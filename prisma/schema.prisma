@@ -537,7 +537,7 @@ model GrammarExercise {
 model UserGrammarProficiency {
   idUser             String
   idGrammar          String
-  proficiency        String   // "unknown" | "weak" | "medium" | "strong"
+  proficiency        ProficiencyLevel @default(UNKNOWN)
   totalAttempts      Int      @default(0)
   correctCount       Int      @default(0)
   wrongCount         Int      @default(0)
