@@ -419,6 +419,7 @@ model VocabSeed {
   VocabType       VocabType
   tier            Int      @default(1)
   frequencyRank   Int?
+  isVerified      Boolean  @default(false)  // NEW — verified for cloze use
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
@@ -427,6 +428,7 @@ model VocabSeed {
 
   @@unique([word, VocabType])
   @@index([tier, frequencyRank])
+  @@index([isVerified])                            // NEW index
 }
 
 model VocabMastery {
