@@ -787,7 +787,7 @@ private async createBasicGrammarTask(minutes: number): Promise<DailyTask> {
 
 private async getGrammarWeakAreas(userId: string, limit: number): Promise<any[]> {
   const proficiencies = await this.db.userGrammarProficiency.findMany({
-    where: { idUser: userId, proficiency: { in: ['weak', 'unknown'] } },
+    where: { idUser: userId, proficiency: { in: ['WEAK', 'UNKNOWN'] } },
     take: limit,
     include: { grammar: true },
     orderBy: { updatedAt: 'asc' }
