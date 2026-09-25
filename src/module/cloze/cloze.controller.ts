@@ -20,8 +20,8 @@ export class ClozeController {
   }
 
   @Post('attempts')
-  async start(@Req() req: { user: { idUser: string } }, @Body() body: { idClozePassage: string }) {
-    return this.clozeService.startAttempt(req.user.idUser, body.idClozePassage);
+  async start(@Req() req: { user: { userId: string } }, @Body() body: { idClozePassage: string }) {
+    return this.clozeService.startAttempt(req.user.userId, body.idClozePassage);
   }
 
   @Post('attempts/:idClozeAttempt/submit')
