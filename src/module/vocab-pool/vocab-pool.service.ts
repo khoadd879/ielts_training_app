@@ -51,7 +51,14 @@ export class VocabPoolService {
   }
 
   async updateSeed(idSeed: string, dto: UpdateVocabSeedDto) {
-    return this.db.vocabSeed.update({ where: { idSeed }, data: dto });
+    try {
+      return await this.db.vocabSeed.update({ where: { idSeed }, data: dto });
+    } catch (e) {
+      if ((e as Prisma.PrismaClientKnownRequestError)?.code === 'P2025') {
+        throw new NotFoundException(`VocabSeed not found: ${idSeed}`);
+      }
+      throw e;
+    }
   }
 
   async deleteSeed(idSeed: string) {
@@ -61,7 +68,14 @@ export class VocabPoolService {
         `Cannot delete: ${blankCount} cloze blank(s) reference this seed`,
       );
     }
-    return this.db.vocabSeed.delete({ where: { idSeed } });
+    try {
+      return await this.db.vocabSeed.delete({ where: { idSeed } });
+    } catch (e) {
+      if ((e as Prisma.PrismaClientKnownRequestError)?.code === 'P2025') {
+        throw new NotFoundException(`VocabSeed not found: ${idSeed}`);
+      }
+      throw e;
+    }
   }
 
   async toggleVerify(idSeed: string) {

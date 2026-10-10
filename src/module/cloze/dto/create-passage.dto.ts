@@ -1,4 +1,4 @@
-import { IsString, IsNotEmpty, IsOptional, IsInt, Min, Max, ValidateNested, IsArray, IsUUID } from 'class-validator';
+import { IsString, IsNotEmpty, IsOptional, IsInt, Min, Max, ValidateNested, IsArray, ArrayMinSize, IsUUID } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class CreateBlankDto {
@@ -35,7 +35,10 @@ export class CreatePassageDto {
   difficulty?: number;
 
   @IsArray()
+  @ArrayMinSize(1, { message: 'blanks must have at least 1 item' })
   @ValidateNested({ each: true })
   @Type(() => CreateBlankDto)
+  // Note: when the request is multipart, this arrives as a JSON string.
+  // The controller parses it back to an array before validation runs.
   blanks: CreateBlankDto[];
 }
