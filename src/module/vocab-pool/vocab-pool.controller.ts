@@ -1,0 +1,67 @@
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  Patch,
+  Post,
+  Query,
+  UseGuards,
+  UsePipes,
+  ValidationPipe,
+} from '@nestjs/common';
+import { ApiBearerAuth } from '@nestjs/swagger';
+import { Role } from '@prisma/client';
+import { RolesGuard } from '../../common/guards/roles.guard';
+import { Roles } from '../../common/decorators/roles.decorator';
+import { VocabPoolService, ListVocabSeedParams } from './vocab-pool.service';
+import { CreateVocabSeedDto } from './dto/create-vocab-seed.dto';
+import { UpdateVocabSeedDto } from './dto/update-vocab-seed.dto';
+
+@ApiBearerAuth()
+@Controller('vocab-pool')
+@UseGuards(RolesGuard)
+@Roles(Role.ADMIN, Role.GIAOVIEN)
+@UsePipes(new ValidationPipe({ whitelist: true, transform: true }))
+export class VocabPoolController {
+  constructor(private readonly service: VocabPoolService) {}
+
+  @Post('create')
+  create(@Body() dto: CreateVocabSeedDto) {
+    return this.service.createSeed(dto);
+  }
+
+  @Get('list')
+  list(
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+    @Query('tier') tier?: string,
+    @Query('verified') verified?: string,
+    @Query('search') search?: string,
+  ) {
+    const params: ListVocabSeedParams = {
+      page: page ? Number(page) : 1,
+      limit: limit ? Number(limit) : 20,
+    };
+    if (tier) params.tier = Number(tier);
+    if (verified !== undefined) params.verified = verified === 'true';
+    if (search) params.search = search;
+    return this.service.listSeeds(params);
+  }
+
+  @Patch('update/:idSeed')
+  update(@Param('idSeed') idSeed: string, @Body() dto: UpdateVocabSeedDto) {
+    return this.service.updateSeed(idSeed, dto);
+  }
+
+  @Delete('delete/:idSeed')
+  remove(@Param('idSeed') idSeed: string) {
+    return this.service.deleteSeed(idSeed);
+  }
+
+  @Patch('verify/:idSeed')
+  toggleVerify(@Param('idSeed') idSeed: string) {
+    return this.service.toggleVerify(idSeed);
+  }
+}
