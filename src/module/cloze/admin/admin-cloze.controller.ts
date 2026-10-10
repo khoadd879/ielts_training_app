@@ -3,6 +3,8 @@ import {
   Post,
   Patch,
   Delete,
+  Get,
+  Query,
   Param,
   Body,
   UseGuards,
@@ -66,6 +68,18 @@ export class AdminClozeController {
     // Injected for completeness; service owns the actual upload call.
     private readonly cloudinaryService: CloudinaryService,
   ) {}
+
+  // Admin list — includes blanks with answers (correctAnswer / idVocabSeed).
+  // The public /cloze/passages list strips those for student safety.
+  @Get('passages')
+  async list(@Query('idTopic') idTopic?: string) {
+    return this.adminService.listPassages(idTopic);
+  }
+
+  @Get('passages/:idClozePassage')
+  async detail(@Param('idClozePassage') idClozePassage: string) {
+    return this.adminService.getPassageDetail(idClozePassage);
+  }
 
   @Post('passages')
   @UseInterceptors(FileInterceptor('imageUrl', { fileFilter: imageFileFilter }))
