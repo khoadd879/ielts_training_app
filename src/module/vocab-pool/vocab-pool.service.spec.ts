@@ -1,7 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConflictException } from '@nestjs/common';
 import { VocabPoolService } from './vocab-pool.service';
-import { DatabaseService } from '../../../database/database.service';
+import { DatabaseService } from '../../database/database.service';
 
 describe('VocabPoolService', () => {
   let service: VocabPoolService;
