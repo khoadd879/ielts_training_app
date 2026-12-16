@@ -99,6 +99,43 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
     return this.publish(EXCHANGES.GRADING, ROUTING_KEYS.WRITE, message);
   }
 
+  async publishGradingWriteConfirmed(message: object): Promise<void> {
+    return this.publishGradingConfirmed(ROUTING_KEYS.WRITE, message);
+  }
+
+  async publishGradingSpeakConfirmed(message: object): Promise<void> {
+    return this.publishGradingConfirmed(ROUTING_KEYS.SPEAK, message);
+  }
+
+  private async publishGradingConfirmed(routingKey: string, message: object): Promise<void> {
+    const connection = this.connection;
+    if (!connection || !this.channel) throw new Error('RabbitMQ is unavailable');
+    const channel = await connection.createConfirmChannel();
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      let returned = false;
+      channel.once('return', () => {
+        returned = true;
+      });
+      channel.publish(
+        EXCHANGES.GRADING,
+        routingKey,
+        Buffer.from(JSON.stringify(message)),
+        { mandatory: true, persistent: true, contentType: 'application/json' },
+      );
+      await Promise.race([
+        channel.waitForConfirms(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Grading confirmation timed out')), 4000);
+        }),
+      ]);
+      if (returned) throw new Error('Grading queue is unavailable');
+    } finally {
+      if (timer) clearTimeout(timer);
+      void channel.close().catch(() => undefined);
+    }
+  }
+
   async publishGradingSpeak(message: object): Promise<boolean> {
     return this.publish(EXCHANGES.GRADING, ROUTING_KEYS.SPEAK, message);
   }
@@ -234,9 +271,25 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy {
     await this.channel.assertExchange(EXCHANGES.GRADING, 'direct', {
       durable: true,
     });
+    await this.channel.assertQueue(QUEUES.GRADING_TRACK_PERF, { durable: true });
+    await this.channel.bindQueue(QUEUES.GRADING_TRACK_PERF, EXCHANGES.GRADING, ROUTING_KEYS.TRACK_PERF);
     await this.channel.assertExchange(EXCHANGES.CHATBOT, 'direct', {
       durable: true,
     });
+
+    await this.channel.assertExchange('dlx.exchange', 'direct', { durable: true });
+    for (const { exchange, queue, routingKey } of [
+      { exchange: EXCHANGES.MODERATION, queue: QUEUES.MODERATION_FORUM, routingKey: ROUTING_KEYS.MODERATION_FORUM },
+      { exchange: EXCHANGES.VOCAB, queue: QUEUES.VOCAB_SUGGEST, routingKey: ROUTING_KEYS.VOCAB_SUGGEST },
+    ]) {
+      await this.channel.assertExchange(exchange, 'direct', { durable: true });
+      await this.channel.assertQueue(queue, {
+        durable: true,
+        deadLetterExchange: 'dlx.exchange',
+        deadLetterRoutingKey: 'failed',
+      });
+      await this.channel.bindQueue(queue, exchange, routingKey);
+    }
   }
 
   private async ensureChatbotReplyConsumer(): Promise<void> {

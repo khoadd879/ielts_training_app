@@ -6,6 +6,8 @@ import {
 } from 'cloudinary';
 import * as streamifier from 'streamifier';
 
+type DestroyApiResponse = { result: string };
+
 @Injectable()
 export class CloudinaryService {
   //File validation constants
@@ -67,5 +69,9 @@ export class CloudinaryService {
 
       streamifier.createReadStream(file.buffer).pipe(uploadStream);
     });
+  }
+
+  deleteFile(publicId: string): Promise<DestroyApiResponse> {
+    return cloudinary.uploader.destroy(publicId) as Promise<DestroyApiResponse>;
   }
 }

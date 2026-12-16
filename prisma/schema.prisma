@@ -278,6 +278,9 @@ model UserTestResult {
   createdAt      DateTime   @default(now())
   updatedAt      DateTime   @updatedAt
 
+  writingDraft Json? @db.JsonB
+  gradingPerformanceTrackedAt DateTime?
+
   // Relations
   user                 User                     @relation(fields: [idUser], references: [idUser], onDelete: Cascade)
   test                 Test                     @relation(fields: [idTest], references: [idTest], onDelete: Cascade)
@@ -328,6 +331,9 @@ model UserWritingSubmission {
   submittedAt        DateTime      @default(now())
   gradedAt           DateTime? /// Set when AI worker returns result
 
+  gradingRevision        String?
+  gradingDispatchPending Boolean @default(false)
+
   // Relations
   user        User            @relation(fields: [idUser], references: [idUser], onDelete: Cascade)
   writingTask WritingTask     @relation(fields: [idWritingTask], references: [idWritingTask], onDelete: Cascade)
@@ -337,6 +343,7 @@ model UserWritingSubmission {
   idCreditTransaction String?
 
   @@index([idUser, aiGradingStatus, submittedAt])
+  @@index([gradingDispatchPending, submittedAt])
   @@index([aiGradingStatus]) // For worker polling
 }
 
@@ -359,6 +366,8 @@ model UserSpeakingSubmission {
   aiDetailedFeedback Json?         @db.JsonB /// { fc, lr, gra, pronunciation } with scores + comments
   submittedAt        DateTime      @default(now())
   gradedAt           DateTime? /// Set when AI worker returns result
+  gradingRevision    String?
+  gradingDispatchPending Boolean @default(false)
 
   // Relations
   user         User            @relation(fields: [idUser], references: [idUser], onDelete: Cascade)
@@ -369,6 +378,7 @@ model UserSpeakingSubmission {
   idCreditTransaction String?
 
   @@index([idUser, aiGradingStatus, submittedAt])
+  @@index([gradingDispatchPending, submittedAt])
   @@index([aiGradingStatus]) // For worker polling
 }
 
@@ -467,6 +477,7 @@ model ClozePassage {
   difficulty      Int      @default(1)
   isActive        Boolean  @default(true)
   createdBy       ClozeAuthor @default(ADMIN)
+  imageUrl        String?
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 

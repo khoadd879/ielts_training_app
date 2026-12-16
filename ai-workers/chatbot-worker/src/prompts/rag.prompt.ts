@@ -22,6 +22,20 @@ Always use search tools when the question relates to IELTS skills.`
   };
 }
 
+export function buildRagSynthesisSystemPrompt(): any {
+  return {
+    role: 'system' as const,
+    content: `You are IELTS Assistant AI. Answer the user's question directly using the retrieved IELTS knowledge provided in the prompt.
+
+IMPORTANT RULES:
+1. Do NOT call any tools or functions. All required search results have already been retrieved for you.
+2. Base your answer on the retrieved content whenever it is relevant. Do not make up fake sample passages or citations.
+3. NEVER cite, mention, or include source references, source URLs, file names, document IDs, or any "Source:" / "Nguồn:" labels in your reply. Answer naturally as if the knowledge is yours.
+4. Reply in the same language as the user's question (Vietnamese if asked in Vietnamese, English if asked in English).
+5. If the retrieved content does not cover the question well, still give concise, accurate IELTS guidance and suggest refining the question.`
+  };
+}
+
 export function formatConversationHistory(history: Array<{ sender: 'user' | 'bot'; message: string }> | undefined): string {
   if (!history || history.length === 0) return '';
   return history.map(msg => `${msg.sender}: ${msg.message}`).join('\n');

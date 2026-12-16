@@ -1,10 +1,12 @@
 import {
   Injectable,
   BadRequestException,
+  ConflictException,
   NotFoundException,
   Logger,
 } from '@nestjs/common';
 import { DatabaseService } from 'src/database/database.service';
+import { UpdateSubscriptionPackageDto } from './dto/update-subscription-package.dto';
 
 @Injectable()
 export class SubscriptionService {
@@ -23,6 +25,104 @@ export class SubscriptionService {
 
   async createPackage(dto: any) {
     return this.db.subscriptionPackage.create({ data: dto });
+  }
+
+  async getAllPackages() {
+    return this.db.subscriptionPackage.findMany({
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'desc' }],
+    });
+  }
+
+  async updatePackage(idPackage: string, dto: UpdateSubscriptionPackageDto) {
+    const existing = await this.db.subscriptionPackage.findUnique({
+      where: { idPackage },
+    });
+    if (!existing) {
+      throw new NotFoundException('Subscription package not found');
+    }
+
+    const {
+      name,
+      description,
+      billingCycle,
+      price,
+      priceUnit,
+      creditsQuota,
+      features,
+      badge,
+      isActive,
+      isFeatured,
+      sortOrder,
+    } = dto;
+
+    try {
+      return await this.db.subscriptionPackage.update({
+        where: { idPackage },
+        data: {
+          ...(name !== undefined && { name }),
+          ...(description !== undefined && { description }),
+          ...(billingCycle !== undefined && { billingCycle }),
+          ...(price !== undefined && { price }),
+          ...(priceUnit !== undefined && { priceUnit }),
+          ...(creditsQuota !== undefined && { creditsQuota }),
+          ...(features !== undefined && { features }),
+          ...(badge !== undefined && { badge }),
+          ...(isActive !== undefined && { isActive }),
+          ...(isFeatured !== undefined && { isFeatured }),
+          ...(sortOrder !== undefined && { sortOrder }),
+        },
+      });
+    } catch (error: any) {
+      if (error?.code === 'P2002') {
+        throw new ConflictException('Subscription package name already exists');
+      }
+      throw error;
+    }
+  }
+
+  async togglePackageActive(idPackage: string, isActive: boolean) {
+    const existing = await this.db.subscriptionPackage.findUnique({
+      where: { idPackage },
+    });
+    if (!existing) {
+      throw new NotFoundException('Subscription package not found');
+    }
+
+    return this.db.subscriptionPackage.update({
+      where: { idPackage },
+      data: { isActive },
+    });
+  }
+
+  async deletePackage(idPackage: string) {
+    const existing = await this.db.subscriptionPackage.findUnique({
+      where: { idPackage },
+    });
+    if (!existing) {
+      throw new NotFoundException('Subscription package not found');
+    }
+
+    const [subscriptionCount, paymentCount] = await Promise.all([
+      this.db.userSubscription.count({ where: { idPackage } }),
+      this.db.paymentTransaction.count({
+        where: { idSubscriptionPackage: idPackage },
+      }),
+    ]);
+
+    if (subscriptionCount > 0 || paymentCount > 0) {
+      throw new ConflictException(
+        'Cannot delete subscription package because it is referenced by existing subscriptions or payment transactions',
+      );
+    }
+
+    await this.db.subscriptionPackage.delete({
+      where: { idPackage },
+    });
+
+    return {
+      message: 'Subscription package deleted successfully',
+      idPackage,
+    };
   }
 
   // ===== Subscription Operations =====

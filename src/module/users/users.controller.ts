@@ -1,5 +1,6 @@
 import {
   Controller,
+  ForbiddenException,
   Get,
   Post,
   Body,
@@ -7,6 +8,7 @@ import {
   Param,
   Delete,
   Query,
+  Req,
   UseGuards,
   UseInterceptors,
   UploadedFile,
@@ -57,7 +59,7 @@ export class UsersController {
   }
 
   @Get('get-all')
-  @Roles(Role.ADMIN)
+  @Roles(Role.ADMIN, Role.GIAOVIEN)
   findAll(@Query() pagination: PaginationDto) {
     return this.usersService.findAll(pagination);
   }
@@ -69,7 +71,6 @@ export class UsersController {
   }
 
   @Patch('update-user/:idUser')
-  @Roles(Role.ADMIN)
   @UseInterceptors(FileInterceptor('avatar'))
   @ApiConsumes('multipart/form-data')
   @ApiBody({
@@ -84,6 +85,7 @@ export class UsersController {
         gender: { type: 'string', example: 'Male' },
         role: { type: 'string', example: 'USER' },
         level: { type: 'string', example: 'Low' },
+        isActive: { type: 'boolean', example: true },
         avatar: { type: 'string', format: 'binary' },
       },
     },
@@ -91,9 +93,19 @@ export class UsersController {
   async update(
     @Param('idUser') idUser: string,
     @Body() updateUserDto: UpdateUserDto,
+    @Req() req: any,
     @UploadedFile() file?: Express.Multer.File,
   ) {
-    return this.usersService.update(idUser, updateUserDto, file);
+    const isAdmin = req?.user?.role === Role.ADMIN;
+    const isSelf = req?.user?.userId === idUser;
+    if (!isAdmin && !isSelf) {
+      throw new ForbiddenException('You can only update your own profile');
+    }
+    const sanitizedDto: UpdateUserDto = isAdmin
+      ? updateUserDto
+      : (({ role: _r, accountType: _a, isActive: _active, ...rest }) =>
+          rest as UpdateUserDto)(updateUserDto);
+    return this.usersService.update(idUser, sanitizedDto, file);
   }
 
   @Delete('delete-user/:idUser')

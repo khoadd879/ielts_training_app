@@ -8,7 +8,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { ProficiencyLevel } from '@prisma/client';
+import { Prisma, ProficiencyLevel } from '@prisma/client';
 import { CreateVocabularyDto } from './dto/create-vocabulary.dto';
 import { UpdateVocabularyDto } from './dto/update-vocabulary.dto';
 import { SubmitReviewDto, GetDueReviewDto, GetTierRecommendationDto } from './dto/review.dto';
@@ -493,7 +493,7 @@ export class VocabularyService {
     }
 
     const jobId = uuidv4();
-    await this.cache.set(`vocab-job-active:${lowerWord}`, jobId, 300);
+    await this.cache.set(`vocab-job-active:${lowerWord}`, jobId, 300_000);
     const requestedByUserId = req?.user?.idUser ?? null;
     await this.rabbitMQService.publishVocabSuggest({
       jobId,
@@ -586,26 +586,32 @@ export class VocabularyService {
 
     for (const answer of answers) {
       const { vocabId, isCorrect } = answer;
+      if (!vocabId) continue;
 
-      // vocabId is VocabSeed.idSeed
-      const seed = await this.databaseService.vocabSeed.findUnique({ where: { idSeed: vocabId } });
-      if (!seed) continue;
-
-      // Find-or-create user copy
+      // Support both VocabSeed.idSeed (new words) and Vocabulary.idVocab (due review words)
       let userVocab = await this.databaseService.vocabulary.findFirst({
-        where: { idUser, word: seed.word },
+        where: { idVocab: vocabId, idUser },
       });
+
       if (!userVocab) {
-        userVocab = await this.databaseService.vocabulary.create({
-          data: {
-            idUser,
-            word: seed.word,
-            meaning: seed.meaning,
-            phonetic: seed.phonetic,
-            VocabType: seed.VocabType,
-            sourceSeedId: seed.idSeed,
-          },
+        const seed = await this.databaseService.vocabSeed.findUnique({ where: { idSeed: vocabId } });
+        if (!seed) continue;
+
+        userVocab = await this.databaseService.vocabulary.findFirst({
+          where: { idUser, word: seed.word },
         });
+        if (!userVocab) {
+          userVocab = await this.databaseService.vocabulary.create({
+            data: {
+              idUser,
+              word: seed.word,
+              meaning: seed.meaning,
+              phonetic: seed.phonetic,
+              VocabType: seed.VocabType,
+              sourceSeedId: seed.idSeed,
+            },
+          });
+        }
       }
 
       // Find-or-create mastery
@@ -832,6 +838,8 @@ export class VocabularyService {
       });
       const existingWords = new Set(userWordTexts.map(w => w.word.toLowerCase()));
 
+      // Tier 1+2 preferred (3k general + AWL). Fallback to tier 3 (specialized)
+      // when pool empty due to legacy backfill tier mismatch.
       newWords = await this.databaseService.vocabSeed.findMany({
         where: {
           word: { notIn: Array.from(existingWords) },
@@ -839,6 +847,24 @@ export class VocabularyService {
         },
         take: slotsNeeded * 3,
       });
+
+      if (newWords.length < slotsNeeded * 2) {
+        const existingIds = newWords.map((s) => s.idSeed);
+        const fallback = await this.databaseService.vocabSeed.findMany({
+          where: {
+            word: {
+              notIn: [
+                ...Array.from(existingWords),
+                ...newWords.map((s) => s.word.toLowerCase()),
+              ],
+            },
+            idSeed: { notIn: existingIds },
+            tier: 3,
+          },
+          take: (slotsNeeded - newWords.length) * 3,
+        });
+        newWords = [...newWords, ...fallback];
+      }
 
       newWords = shuffle(newWords).slice(0, slotsNeeded).map(v => ({
         idVocab: v.idSeed,
@@ -880,52 +906,73 @@ export class VocabularyService {
 
   /**
    * Save a VocabSeed word to user's collection (clone + mastery).
+   * Race-safe via serializable transaction with retry on P2034 (write
+   * conflict). Concurrent calls for the same (idUser, vocabId) end up
+   * either both seeing the row created by the other, or one retries.
    */
   async saveToCollection(idUser: string, vocabId: string, topicId?: string) {
     // vocabId is VocabSeed.idSeed
     const seed = await this.databaseService.vocabSeed.findUnique({ where: { idSeed: vocabId } });
     if (!seed) throw new BadRequestException('Word not found');
 
-    const existing = await this.databaseService.vocabulary.findFirst({
-      where: { idUser, word: { equals: seed.word, mode: 'insensitive' } },
-    });
+    const MAX_RETRIES = 3;
+    for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+      try {
+        return await this.databaseService.$transaction(
+          async (tx) => {
+            const existing = await tx.vocabulary.findFirst({
+              where: { idUser, word: { equals: seed.word, mode: 'insensitive' } },
+            });
 
-    if (existing) {
-      if (topicId) {
-        await this.databaseService.vocabulary.update({
-          where: { idVocab: existing.idVocab },
-          data: { idTopic: topicId },
-        });
+            if (existing) {
+              if (topicId) {
+                await tx.vocabulary.update({
+                  where: { idVocab: existing.idVocab },
+                  data: { idTopic: topicId },
+                });
+              }
+              return { message: 'Word already in collection', idVocab: existing.idVocab };
+            }
+
+            const tomorrow = new Date();
+            tomorrow.setDate(tomorrow.getDate() + 1);
+
+            const vocab = await tx.vocabulary.create({
+              data: {
+                idUser,
+                word: seed.word,
+                meaning: seed.meaning,
+                phonetic: seed.phonetic,
+                VocabType: seed.VocabType,
+                example: seed.example,
+                sourceSeedId: seed.idSeed,
+                idTopic: topicId || null,
+              },
+            });
+            await tx.vocabMastery.create({
+              data: {
+                idVocab: vocab.idVocab,
+                nextReviewAt: tomorrow,
+                status: ProficiencyLevel.UNKNOWN,
+              },
+            });
+            return { message: 'Word saved to collection', idVocab: vocab.idVocab };
+          },
+          { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+        );
+      } catch (e: any) {
+        // P2034 = serialization failure (Postgres SQLSTATE 40001). Retry up to
+        // MAX_RETRIES-1 times; final attempt surfaces the error.
+        if (e?.code === 'P2034' && attempt < MAX_RETRIES - 1) {
+          this.logger.warn(
+            `saveToCollection retry ${attempt + 1}/${MAX_RETRIES - 1} for ${idUser}/${vocabId} due to write conflict`,
+          );
+          continue;
+        }
+        throw e;
       }
-      return { message: 'Word already in collection', idVocab: existing.idVocab };
     }
-
-    const tomorrow = new Date();
-    tomorrow.setDate(tomorrow.getDate() + 1);
-
-    const newVocab = await this.databaseService.$transaction(async (tx) => {
-      const vocab = await tx.vocabulary.create({
-        data: {
-          idUser,
-          word: seed.word,
-          meaning: seed.meaning,
-          phonetic: seed.phonetic,
-          VocabType: seed.VocabType,
-          example: seed.example,
-          sourceSeedId: seed.idSeed,
-          idTopic: topicId || null,
-        },
-      });
-      await tx.vocabMastery.create({
-        data: {
-          idVocab: vocab.idVocab,
-          nextReviewAt: tomorrow,
-          status: ProficiencyLevel.UNKNOWN,
-        },
-      });
-      return vocab;
-    });
-
-    return { message: 'Word saved to collection', idVocab: newVocab.idVocab };
+    // Unreachable — the loop either returns or throws.
+    throw new BadRequestException('saveToCollection: exceeded retry budget');
   }
 }

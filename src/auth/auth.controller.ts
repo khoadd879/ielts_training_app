@@ -56,7 +56,7 @@ export class AuthController {
   @ApiBody({ type: ResendOtpDTO })
   @Public()
   @Throttle({ default: { limit: 3, ttl: 60000 } })
-  async resendOtp(@Body() body: { email: string; type: 'OTP' | 'RESET_LINK' }) {
+  async resendOtp(@Body() body: ResendOtpDTO) {
     return this.authService.resendOtp(body.email, body.type);
   }
 
@@ -86,17 +86,10 @@ export class AuthController {
   @ApiBody({ type: ResetPasswordDto })
   @Public()
   @Throttle({ default: { limit: 5, ttl: 60000 } })
-  async resetPassword(
-    @Body()
-    body: {
-      email: string;
-      otp: string;
-      newPassword: string;
-      confirmPassword: string;
-    },
-  ) {
+  async resetPassword(@Body() body: ResetPasswordDto) {
     return this.authService.resetPassword(
       body.email,
+      body.otp,
       body.newPassword,
       body.confirmPassword,
     );

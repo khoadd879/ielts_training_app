@@ -91,13 +91,17 @@ export interface SpeakingCriterionFeedback {
  */
 export interface SpeakingDetailedFeedback {
   /** Fluency and Coherence */
-  fluencyAndCoherence: SpeakingCriterionFeedback;
+  fluencyAndCoherence: SpeakingCriterionFeedback & {
+    coherenceScore?: number;
+    acousticFluencyScore?: number | null;
+  };
   /** Lexical Resource */
   lexicalResource: SpeakingCriterionFeedback;
   /** Grammatical Range and Accuracy */
   grammaticalRangeAndAccuracy: SpeakingCriterionFeedback;
   /** Pronunciation */
-  pronunciation: SpeakingCriterionFeedback;
+  pronunciation: SpeakingCriterionFeedback | null;
+  scoreBasis?: 'acoustic_and_transcript' | 'transcript_only';
   /** Overall summary / general feedback */
   generalFeedback: string;
   /** Optional: specific utterance-level corrections */

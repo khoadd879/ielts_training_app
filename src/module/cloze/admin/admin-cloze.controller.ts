@@ -117,6 +117,14 @@ export class AdminClozeController {
         throw new BadRequestException(`blanks is not valid JSON: ${(e as Error).message}`);
       }
     }
+    if (body && typeof body.imageRemoved === 'string') {
+      body = { ...body, imageRemoved: body.imageRemoved === 'true' };
+    }
+    // If imageUrl in body is not a string (e.g. from multipart form), delete it so validator doesn't reject
+    if (body && typeof body.imageUrl !== 'string') {
+      const { imageUrl, ...rest } = body;
+      body = rest;
+    }
     const instance = plainToInstance(DtoClass, body, { enableImplicitConversion: true });
     const errors = validateSync(instance, { whitelist: true, forbidNonWhitelisted: false });
     if (errors.length > 0) {

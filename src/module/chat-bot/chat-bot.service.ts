@@ -50,7 +50,7 @@ export class ChatBotService implements OnModuleInit {
       ...oldMessages,
       { sender, message, time: new Date().toISOString() },
     ];
-    await this.cacheManager.set(key, JSON.stringify(newMessages), 86400); // TTL = 1 ngày
+    await this.cacheManager.set(key, JSON.stringify(newMessages), 86_400_000); // TTL = 1 ngày (ms)
   }
 
   // Lấy toàn bộ hội thoại
@@ -112,7 +112,7 @@ export class ChatBotService implements OnModuleInit {
       const rawText = response.text?.trim() ?? '';
       const reply = this.cleanReply(rawText);
 
-      await this.cacheManager.set(cacheKey, reply, 86400); // cache 15 phút
+      await this.cacheManager.set(cacheKey, reply, 900_000); // cache 15 phút (ms)
       return reply;
     } catch (error) {
       this.logger.error(' Gemini API error:', error);

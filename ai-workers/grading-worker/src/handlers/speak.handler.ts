@@ -1,5 +1,6 @@
+import { buildSpeakingFeedback, getAcousticScores } from '../services/acoustic-scoring';
 import { Channel } from 'amqplib';
-import axios from 'axios';
+import { downloadSpeakingAudio } from '../services/speaking-audio';
 import { GradingSpeakMessage } from '@ai-workers/shared/types/messages';
 import { createGroqService } from '../services/groq.service';
 import { createNeonService } from '../services/neon.service';
@@ -10,11 +11,6 @@ const RETRY_CONFIG = {
   backoffMs: [1000, 2000, 4000],
 };
 
-async function downloadAudio(url: string): Promise<Buffer> {
-  const response = await axios.get(url, { responseType: 'arraybuffer' });
-  return Buffer.from(response.data);
-}
-
 export async function processSpeakGrading(
   msg: GradingSpeakMessage,
   channel: Channel,
@@ -22,7 +18,8 @@ export async function processSpeakGrading(
   const groq = createGroqService();
   const neon = createNeonService();
 
-  let transcript = msg.transcript;
+  let transcript = msg.transcript?.trim();
+  let audioBuffer: Buffer | undefined;
   let lastError: unknown;
 
   // Step 1: Transcribe audio if no transcript provided
@@ -30,9 +27,10 @@ export async function processSpeakGrading(
     for (let attempt = 0; attempt < RETRY_CONFIG.maxRetries; attempt++) {
       try {
         console.log(`Transcribing audio for: ${msg.submissionId}`);
-        const audioBuffer = await downloadAudio(msg.audioUrl);
-        transcript = await groq.transcribeAudio(audioBuffer);
+        audioBuffer ??= await downloadSpeakingAudio(msg.audioUrl);
+        transcript = (await groq.transcribeAudio(audioBuffer)).trim();
         console.log(`Transcription completed: ${transcript.substring(0, 50)}...`);
+        if (!transcript) throw new Error('Transcript is empty');
         break;
       } catch (error) {
         lastError = error;
@@ -48,7 +46,7 @@ export async function processSpeakGrading(
 
     if (!transcript) {
       console.error('Transcription failed after all retries');
-      await neon.updateSpeakingSubmission(msg.submissionId, {
+      const applied = await neon.updateSpeakingSubmission(msg.submissionId, msg.gradingRevision, {
         aiGradingStatus: 'FAILED',
         aiOverallScore: 0,
         aiDetailedFeedback: {
@@ -56,6 +54,10 @@ export async function processSpeakGrading(
         },
         gradedAt: new Date(),
       });
+      if (!applied) {
+        await neon.disconnect();
+        return;
+      }
 
       // Refund credits or subscription quota for failed grading
       try {
@@ -80,17 +82,21 @@ export async function processSpeakGrading(
       // Don't rethrow - grading already failed, we don't want to retry the refund
 
       await neon.disconnect();
-      throw lastError;
+      return;
     }
   }
+
+  const acoustic = getAcousticScores(msg.audioUrl, transcript, audioBuffer);
 
   // Step 2: Grade the transcript
   for (let attempt = 0; attempt < RETRY_CONFIG.maxRetries; attempt++) {
     try {
+      const grammarList = await neon.getGrammarList();
       const prompt = buildSpeakingPrompt(
         transcript,
         msg.taskTitle,
         msg.questionsText,
+        grammarList,
       );
 
       const responseText = await groq.chatcompletion(prompt);
@@ -102,34 +108,16 @@ export async function processSpeakGrading(
 
       const result = JSON.parse(cleanJson) as SpeakingGradingResult;
 
-      // Calculate overall score as average of 4 criteria
-      const overallScore = Math.round(
-        (result.fluencyAndCoherence.score +
-          result.lexicalResource.score +
-          result.grammaticalRangeAndAccuracy.score +
-          result.pronunciation.score) /
-          4 *
-          2,
-      ) / 2;
-
-      await neon.updateSpeakingSubmission(msg.submissionId, {
+      const applied = await neon.updateSpeakingSubmission(msg.submissionId, msg.gradingRevision, {
         aiGradingStatus: 'COMPLETED',
         transcript,
-        aiOverallScore: overallScore,
-        aiDetailedFeedback: {
-          fluencyAndCoherence: result.fluencyAndCoherence,
-          lexicalResource: result.lexicalResource,
-          grammaticalRangeAndAccuracy: result.grammaticalRangeAndAccuracy,
-          pronunciation: result.pronunciation,
-          generalFeedback: result.generalFeedback,
-          detailedCorrections: result.detailedCorrections ?? [],
-        },
+        ...buildSpeakingFeedback(result, await acoustic),
         gradedAt: new Date(),
       });
-
-      // Aggregate to UserTestResult.bandScore when all sibling submissions
-      // are terminal (see neon.service.ts.aggregateSpeakingTestResultIfReady).
-      await neon.aggregateSpeakingTestResultIfReady(msg.submissionId);
+      if (!applied) {
+        await neon.disconnect();
+        return;
+      }
 
       // Save grammar violations for tracking
       if (result.grammarViolations && result.grammarViolations.length > 0) {
@@ -156,7 +144,7 @@ export async function processSpeakGrading(
   }
 
   // All retries failed
-  await neon.updateSpeakingSubmission(msg.submissionId, {
+  const applied = await neon.updateSpeakingSubmission(msg.submissionId, msg.gradingRevision, {
     aiGradingStatus: 'FAILED',
     transcript,
     aiOverallScore: 0,
@@ -165,10 +153,10 @@ export async function processSpeakGrading(
     },
     gradedAt: new Date(),
   });
-
-  // Aggregate on FAILED too so partially-graded testResults can still resolve
-  // a bandScore (FAILED contributes 0).
-  await neon.aggregateSpeakingTestResultIfReady(msg.submissionId);
+  if (!applied) {
+    await neon.disconnect();
+    return;
+  }
 
   // Refund credits or subscription quota for failed grading
   try {
@@ -193,5 +181,4 @@ export async function processSpeakGrading(
   // Don't rethrow - grading already failed, we don't want to retry the refund
 
   await neon.disconnect();
-  throw lastError;
 }

@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -7,11 +8,16 @@ import {
   Patch,
   Post,
   Query,
+  Res,
+  UploadedFile,
   UseGuards,
+  UseInterceptors,
   UsePipes,
   ValidationPipe,
 } from '@nestjs/common';
-import { ApiBearerAuth } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiBody, ApiConsumes } from '@nestjs/swagger';
+import { FileInterceptor } from '@nestjs/platform-express';
+import type { Response } from 'express';
 import { Role } from '@prisma/client';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
@@ -63,5 +69,41 @@ export class VocabPoolController {
   @Patch('verify/:idSeed')
   toggleVerify(@Param('idSeed') idSeed: string) {
     return this.service.toggleVerify(idSeed);
+  }
+
+  @Post('bulk-import')
+  @UseInterceptors(FileInterceptor('file'))
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({
+    schema: {
+      type: 'object',
+      properties: {
+        file: {
+          type: 'string',
+          format: 'binary',
+          description: 'Excel (.xlsx, .xls) or CSV file containing vocabulary data',
+        },
+      },
+    },
+  })
+  async bulkImport(@UploadedFile() file?: Express.Multer.File) {
+    if (!file) {
+      throw new BadRequestException('Vui lòng chọn file Excel hoặc CSV để tải lên');
+    }
+    return this.service.bulkImport(file.buffer);
+  }
+
+  @Get('template')
+  downloadTemplate(@Res() res: Response) {
+    const buffer = this.service.generateTemplate();
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    );
+    res.setHeader(
+      'Content-Disposition',
+      'attachment; filename="Mau_Nhap_Tu_Vung_Vocab_Pool.xlsx"',
+    );
+    return res.end(buffer);
   }
 }

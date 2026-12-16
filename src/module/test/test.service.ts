@@ -16,7 +16,7 @@ import { CloudinaryService } from 'src/cloudinary/cloudinary.service';
 import { UsersService } from '../users/users.service';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import type { Cache } from 'cache-manager';
-import { TestType } from '@prisma/client';
+import { QuestionType, TestType } from '@prisma/client';
 
 @Injectable()
 export class TestService {
@@ -397,17 +397,15 @@ export class TestService {
    * Strip correct answers from metadata before sending to students
    */
   private sanitizeMetadataForUser(metadata: any): any {
+    if (Array.isArray(metadata)) {
+      return metadata.map((value) => this.sanitizeMetadataForUser(value));
+    }
     if (!metadata || typeof metadata !== 'object') return metadata;
-    const sanitized = { ...metadata };
-    // Remove any field that reveals the correct answer
-    delete sanitized.correctOptionIndexes;
-    delete sanitized.correctAnswer;
-    delete sanitized.correctHeadingIndex;
-    delete sanitized.correctParagraph;
-    delete sanitized.correctFeatureLabel;
-    delete sanitized.correctEndingLabel;
-    delete sanitized.correctAnswers;
-    return sanitized;
+    return Object.fromEntries(
+      Object.entries(metadata)
+        .filter(([key]) => !/^correct|^(answer|answers|explanation|isCorrect|acceptedAnswers)$/i.test(key))
+        .map(([key, value]) => [key, this.sanitizeMetadataForUser(value)]),
+    );
   }
 
   async getTest(idTest: string) {
@@ -473,7 +471,19 @@ export class TestService {
               ...group,
               questions: group.questions.map((q) => ({
                 ...q,
-                metadata: this.sanitizeMetadataForUser(q.metadata),
+                metadata: {
+                  ...this.sanitizeMetadataForUser(q.metadata),
+                  ...(q.questionType === QuestionType.MULTIPLE_CHOICE
+                    ? {
+                        selectionCount: Math.max(
+                          1,
+                          Array.isArray((q.metadata as any)?.correctOptionIndexes)
+                            ? (q.metadata as any).correctOptionIndexes.length
+                            : (q.metadata as any)?.isMultiSelect ? 2 : 1,
+                        ),
+                      }
+                    : {}),
+                },
               })),
             })),
           })),

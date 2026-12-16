@@ -4,9 +4,11 @@ import {
   IsBoolean,
   IsOptional,
   IsArray,
+  IsEnum,
   Min,
 } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
+import { BillingCycle } from '@prisma/client';
 
 export class CreateSubscriptionPackageDto {
   @ApiProperty({ example: 'Monthly Pro' })
@@ -21,9 +23,9 @@ export class CreateSubscriptionPackageDto {
   @IsOptional()
   description?: string;
 
-  @ApiProperty({ example: 'MONTHLY', enum: ['MONTHLY', 'ANNUAL'] })
-  @IsString()
-  billingCycle: string;
+  @ApiProperty({ example: 'MONTHLY', enum: BillingCycle })
+  @IsEnum(BillingCycle)
+  billingCycle: BillingCycle;
 
   @ApiProperty({ example: 199000 })
   @IsNumber()

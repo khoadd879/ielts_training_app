@@ -1,5 +1,9 @@
+import { Role } from '@prisma/client';
+import { RolesGuard } from 'src/common/guards/roles.guard';
+import { Roles } from 'src/common/decorators/roles.decorator';
 import {
   Controller,
+  UseGuards,
   Get,
   Post,
   Body,
@@ -51,6 +55,8 @@ export class QuestionGroupController {
     return this.questionGroupService.findByIdPart(idPart);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN, Role.GIAOVIEN)
   @Get('get-by-id/:idQuestionGroup')
   findById(@Param('idQuestionGroup') idQuestionGroup: string) {
     return this.questionGroupService.findById(idQuestionGroup);

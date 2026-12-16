@@ -1,9 +1,10 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { QuestionType } from '@prisma/client';
-import { IsEnum, IsNotEmpty, IsObject } from 'class-validator';
+import { IsEnum, IsNotEmpty, IsObject, IsString } from 'class-validator';
 
 export class CreateUserAnswerDto {
   @IsNotEmpty()
+  @IsString()
   @ApiProperty({ example: 'question-uuid' })
   idQuestion: string;
 

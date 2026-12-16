@@ -34,6 +34,10 @@ export class CreatePassageDto {
   @Max(3)
   difficulty?: number;
 
+  @IsOptional()
+  @IsString()
+  imageUrl?: string;
+
   @IsArray()
   @ArrayMinSize(1, { message: 'blanks must have at least 1 item' })
   @ValidateNested({ each: true })

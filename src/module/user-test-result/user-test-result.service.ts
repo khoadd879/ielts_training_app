@@ -1,3 +1,5 @@
+import { getStudyDay } from 'src/core/utils/study-day.util';
+import { randomUUID } from 'node:crypto';
 import {
   BadRequestException,
   Inject,
@@ -11,6 +13,7 @@ import { DatabaseService } from 'src/database/database.service';
 import { StreakService } from '../streak-service/streak-service.service';
 import {
   Level,
+  Prisma,
   QuestionType,
   TestStatus,
   TestType,
@@ -120,7 +123,7 @@ export class UserTestResultService {
              MAX("bandScore")::float AS "maxBand",
              MAX("finishedAt") AS "lastFinishedAt"
         FROM "UserTestResult"
-       WHERE "idUser" = ${idUser}::uuid
+       WHERE "idUser" = ${idUser}
          AND "status" = 'FINISHED'::"TestStatus"
        GROUP BY "idTest"
     `;
@@ -157,9 +160,12 @@ export class UserTestResultService {
              r."finishedAt" AS "finishedAt"
         FROM "UserTestResult" r
         JOIN "Test" t ON t."idTest" = r."idTest"
-       WHERE r."idUser" = ${idUser}::uuid
+       WHERE r."idUser" = ${idUser}
          AND r."status" = 'FINISHED'::"TestStatus"
-         AND r."bandScore" > 0
+         AND (
+           r."bandScore" > 0
+           OR t."testType" IN ('READING'::"TestType", 'LISTENING'::"TestType")
+         )
        ORDER BY t."testType", r."finishedAt" DESC
     `;
 
@@ -187,12 +193,13 @@ export class UserTestResultService {
     };
   }
 
-  async findOne(idTestResult: string) {
+  async findOne(idTestResult: string, idUser: string) {
     const data = await this.databaseService.userTestResult.findUnique({
-      where: { idTestResult },
+      where: { idTestResult, idUser },
+      include: { test: { select: { testType: true, duration: true } } },
     });
 
-    if (!data) throw new BadRequestException('Test result not found');
+    if (!data) throw new NotFoundException('Test result not found');
 
     return {
       message: 'Test result retrieved successfully',
@@ -201,22 +208,15 @@ export class UserTestResultService {
     };
   }
 
-  async deleteTestResult(idTestResult: string) {
-    const existingTestResult =
-      await this.databaseService.userTestResult.findUnique({
-        where: {
-          idTestResult,
-        },
-      });
-
-    if (!existingTestResult)
-      throw new BadRequestException('Test result not found');
-
-    await this.databaseService.userTestResult.delete({
-      where: {
-        idTestResult,
-      },
+  async deleteTestResult(idTestResult: string, idUser: string) {
+    const result = await this.databaseService.userTestResult.deleteMany({
+      where: { idTestResult, idUser },
     });
+    if (!result.count) throw new NotFoundException('Test result not found');
+    await Promise.allSettled([
+      this.cache.del(`test-results:${idUser}`),
+      this.cache.del(`skill-status:${idUser}`),
+    ]);
 
     return {
       message: 'Test result deleted successfully',
@@ -251,17 +251,13 @@ export class UserTestResultService {
     };
   }
 
-  async resetTest(idTestResult: string) {
-    const result = await this.databaseService.$transaction(async (tx) => {
-      const deletedAnswers = await tx.userAnswer.deleteMany({
-        where: { idTestResult },
-      });
-      await tx.userTestResult.delete({ where: { idTestResult } });
-      return deletedAnswers.count;
+  async resetTest(idTestResult: string, idUser: string) {
+    const { count } = await this.databaseService.userTestResult.deleteMany({
+      where: { idTestResult, idUser, status: TestStatus.IN_PROGRESS },
     });
-
+    if (!count) throw new NotFoundException('In-progress test result not found');
     return {
-      message: `Test reset successfully, deleted ${result} answers`,
+      message: 'Test reset successfully',
       status: 200,
     };
   }
@@ -312,7 +308,7 @@ export class UserTestResultService {
     // 2. Build question map from test structure
     const questionMap = new Map<
       string,
-      { questionType: string; metadata: any }
+      { questionType: QuestionType; metadata: any }
     >();
     for (const part of testResult.test.parts) {
       for (const q of part.questions) {
@@ -332,20 +328,23 @@ export class UserTestResultService {
     }> = [];
     let totalCorrect = 0;
 
+    const seenQuestions = new Set<string>();
     for (const ans of dto.answers) {
       const question = questionMap.get(ans.idQuestion);
-      const isCorrect = question
-        ? this.evaluateAnswer(
-            question.questionType,
-            question.metadata,
-            ans.answerPayload,
-          )
-        : false;
+      if (!question || seenQuestions.has(ans.idQuestion)) {
+        throw new BadRequestException('Invalid or duplicate answer for this test.');
+      }
+      seenQuestions.add(ans.idQuestion);
+      const isCorrect = this.evaluateAnswer(
+        question.questionType,
+        question.metadata,
+        ans.answerPayload,
+      );
 
       if (isCorrect) totalCorrect++;
       gradedAnswers.push({
         idQuestion: ans.idQuestion,
-        answerType: ans.answerType,
+        answerType: question.questionType,
         answerPayload: ans.answerPayload,
         isCorrect,
       });
@@ -392,8 +391,24 @@ export class UserTestResultService {
     }
 
     // 6. Atomic transaction: save answers + update test result + update XP
-    const updatedResult = await this.databaseService.$transaction(
+    const finishedAt = new Date();
+    await this.databaseService.$transaction(
       async (tx) => {
+        const { count } = await tx.userTestResult.updateMany({
+          where: { idTestResult: dto.idTestResult, idUser, status: TestStatus.IN_PROGRESS },
+          data: {
+            status: TestStatus.FINISHED,
+            finishedAt,
+            totalCorrect,
+            totalQuestions,
+            bandScore,
+            score: totalCorrect,
+            ...(dto.duration != null ? { duration: dto.duration } : {}),
+          },
+        });
+        if (!count) throw new BadRequestException('This test is not in progress.');
+
+
         // Delete any previously saved draft answers
         await tx.userAnswer.deleteMany({
           where: { idTestResult: dto.idTestResult },
@@ -422,22 +437,13 @@ export class UserTestResultService {
             },
           });
         }
-
-        // Mark test as finished
-        return tx.userTestResult.update({
-          where: { idTestResult: dto.idTestResult },
-          data: {
-            status: 'FINISHED',
-            finishedAt: new Date(),
-            totalCorrect,
-            totalQuestions,
-            bandScore,
-            score: totalCorrect,
-            ...(dto.duration != null ? { duration: dto.duration } : {}),
-          },
-        });
       },
     );
+
+    await Promise.allSettled([
+      this.cache.del(`test-results:${idUser}`),
+      this.cache.del(`skill-status:${idUser}`),
+    ]);
 
     // 7. Update streak (non-critical)
     try {
@@ -467,7 +473,7 @@ export class UserTestResultService {
         bandScore,
         totalCorrect,
         totalQuestions,
-        finishedAt: updatedResult.finishedAt,
+        finishedAt,
       },
       status: 200,
     };
@@ -527,16 +533,55 @@ export class UserTestResultService {
     }
   }
 
+  private resolveMcqCorrectIndexes(metadata: any): number[] {
+    if (
+      Array.isArray(metadata?.correctOptionIndexes) &&
+      metadata.correctOptionIndexes.length > 0
+    ) {
+      return metadata.correctOptionIndexes
+        .map((n: any) => Number(n))
+        .filter((n: number) => Number.isInteger(n) && n >= 0);
+    }
+
+    const answerList = metadata?.correctAnswers ?? metadata?.acceptedAnswers;
+    const options = metadata?.options;
+    if (!Array.isArray(answerList) || !Array.isArray(options)) return [];
+
+    const normalizedAnswers = answerList.map((a: any) =>
+      this.normalizeText(String(a ?? '')),
+    );
+    const indexes: number[] = [];
+
+    options.forEach((opt: any, idx: number) => {
+      const optText =
+        typeof opt === 'string' ? opt : String(opt?.text ?? '');
+      const optLabel =
+        typeof opt === 'object' && opt !== null ? String(opt?.label ?? '') : '';
+      const letterLabel = String.fromCharCode(65 + idx);
+      const candidates = [optText, optLabel, letterLabel]
+        .filter(Boolean)
+        .map((c) => this.normalizeText(c));
+      if (candidates.some((c) => normalizedAnswers.includes(c))) {
+        indexes.push(idx);
+      }
+    });
+
+    return indexes;
+  }
+
   private gradeMCQ(payload: any, metadata: any): boolean {
-    const correctIndexes: number[] = metadata.correctOptionIndexes ?? [];
-    const selectedIndexes: number[] = payload.selectedIndexes ?? [];
+    const correctIndexes = this.resolveMcqCorrectIndexes(metadata);
+    const selectedIndexes = payload?.selectedIndexes;
+    if (!Array.isArray(selectedIndexes)) return false;
 
     if (correctIndexes.length === 0 || selectedIndexes.length === 0)
       return false;
     if (correctIndexes.length !== selectedIndexes.length) return false;
 
-    const sortedCorrect = [...correctIndexes].sort();
-    const sortedSelected = [...selectedIndexes].sort();
+    const sortedCorrect = [...correctIndexes].sort((a, b) => a - b);
+    const sortedSelected = [...selectedIndexes]
+      .map((n: any) => Number(n))
+      .sort((a, b) => a - b);
     return sortedCorrect.every((v, i) => v === sortedSelected[i]);
   }
 
@@ -587,7 +632,8 @@ export class UserTestResultService {
   }
 
   private gradeFillIn(payload: any, metadata: any): boolean {
-    const correctAnswers: string[] = metadata.correctAnswers ?? [];
+    const correctAnswers: string[] =
+      metadata.correctAnswers ?? metadata.acceptedAnswers ?? [];
     const userText = payload.answerText?.trim();
     if (!userText) return false;
 
@@ -791,9 +837,9 @@ export class UserTestResultService {
     return 0.0;
   }
 
-  async getAllAnswerInTestResult(idTestResult: string) {
+  async getAllAnswerInTestResult(idTestResult: string, idUser: string) {
     const testInfo = await this.databaseService.userTestResult.findUnique({
-      where: { idTestResult },
+      where: { idTestResult, idUser, status: TestStatus.FINISHED },
       select: {
         test: {
           select: {
@@ -803,11 +849,12 @@ export class UserTestResultService {
       },
     });
 
+    if (!testInfo) throw new NotFoundException('Test result not found');
     let data: any;
 
     if (testInfo?.test.testType === TestType.WRITING) {
       data = await this.databaseService.userTestResult.findUnique({
-        where: { idTestResult, status: TestStatus.FINISHED },
+        where: { idTestResult, idUser, status: TestStatus.FINISHED },
         include: {
           test: {
             include: {
@@ -825,6 +872,7 @@ export class UserTestResultService {
       data = await this.databaseService.userTestResult.findUnique({
         where: {
           idTestResult,
+          idUser,
           status: TestStatus.FINISHED,
         },
         include: {
@@ -846,7 +894,8 @@ export class UserTestResultService {
     } else {
       data = await this.databaseService.userTestResult.findFirst({
         where: {
-          idTestResult: idTestResult,
+          idTestResult,
+          idUser,
           status: TestStatus.FINISHED,
         },
         orderBy: {
@@ -884,6 +933,42 @@ export class UserTestResultService {
     };
   }
 
+  async getWritingDraft(idTestResult: string, idUser: string) {
+    const result = await this.databaseService.userTestResult.findFirst({
+      where: { idTestResult, idUser, status: 'IN_PROGRESS', test: { testType: 'WRITING' } },
+      select: {
+        writingDraft: true,
+        writingSubmissions: {
+          where: { gradingRevision: null },
+          orderBy: { submittedAt: 'asc' },
+          select: { idWritingTask: true, submissionText: true },
+        },
+      },
+    });
+    if (!result) throw new NotFoundException('Writing attempt not found');
+    return { writingSubmissions: result.writingDraft ?? result.writingSubmissions };
+  }
+
+  async saveWritingDraft(idTestResult: string, idUser: string, body: FinishTestWritingDto) {
+    const writingSubmissions = body.writingSubmissions ?? [];
+    const tasks = await this.databaseService.writingTask.findMany({
+      where: { idWritingTask: { in: writingSubmissions.map((task) => task.idWritingTask) },
+        test: { userTestResults: { some: { idTestResult, idUser } } } },
+      select: { idWritingTask: true },
+    });
+    if (tasks.length !== writingSubmissions.length) {
+      throw new BadRequestException('Invalid or duplicate writing task');
+    }
+    const updated = await this.databaseService.userTestResult.updateMany({
+      where: { idTestResult, idUser, status: 'IN_PROGRESS', test: { testType: 'WRITING' } },
+      data: { writingDraft: writingSubmissions.map(({ idWritingTask, submissionText }) => ({
+        idWritingTask, submissionText,
+      })) },
+    });
+    if (!updated.count) throw new NotFoundException('Writing attempt not found');
+    return { saved: true };
+  }
+
   async finishTestWriting(
     idTestResult: string,
     idUser: string,
@@ -900,72 +985,90 @@ export class UserTestResultService {
         'You do not have permission to finish this test',
       );
     }
-    if (testResult.status !== 'IN_PROGRESS') {
-      throw new BadRequestException('This test is not in progress.');
-    }
     if (testResult.test.testType !== TestType.WRITING) {
       throw new BadRequestException('This endpoint is for Writing tests only.');
     }
-
-    let submittedCount = 0;
-    const submissionsDetails: SubmissionDetail[] = [];
-
-    if (body?.writingSubmissions && body.writingSubmissions.length > 0) {
-      // Prefetch all writing tasks in one query (avoid N+1)
-      const taskIds = body.writingSubmissions
-        .filter((s) => s.submissionText?.trim())
-        .map((s) => s.idWritingTask);
-
-      const tasks = await this.databaseService.writingTask.findMany({
-        where: { idWritingTask: { in: taskIds } },
-        select: { idWritingTask: true, taskType: true },
-      });
-      const taskMap = new Map(tasks.map((t) => [t.idWritingTask, t]));
-
-      // Enqueue grading for each submission. AI grading is async — the worker
-      // (ai-grading-worker) consumes the queue and eventually updates
-      // UserWritingSubmission.aiOverallScore, then aggregates to update
-      // UserTestResult.bandScore via aggregateTestResultIfReady.
-      //
-      // We do NOT await Promise.all here in a way that tries to extract sync
-      // scores — that was the previous bug (scoreTask1/scoreTask2 hardcoded
-      // to 0). createUserWritingSubmission returns { status: 202, aiGradingStatus:
-      // 'PENDING' } immediately after publishing to the queue.
-      for (const submission of body.writingSubmissions) {
-        if (!submission.submissionText?.trim()) continue;
-        const taskInfo = taskMap.get(submission.idWritingTask);
-        if (!taskInfo) continue;
-
-        try {
-          await this.writingService.createUserWritingSubmission(idTestResult, {
-            idUser: idUser,
-            idWritingTask: submission.idWritingTask,
-            submissionText: submission.submissionText,
-          });
-
-          submittedCount++;
-          submissionsDetails.push({
-            idWritingTask: taskInfo.idWritingTask,
-            taskType: taskInfo.taskType,
-            submissionText: submission.submissionText,
-            aiDetailedFeedback: null,
-            score: null,
-          });
-        } catch (error) {
-          // Surface the error per-task but don't fail the whole submission —
-          // already-created submissions should still count.
-          this.logger.error(
-            `Failed to enqueue grading for task ${submission.idWritingTask}:`,
-            error,
-          );
-        }
-      }
+    if (testResult.status === 'FINISHED') {
+      return {
+        message: 'Writing test already submitted.',
+        data: { idTestResult, finishedAt: testResult.finishedAt, bandScore: testResult.bandScore },
+        status: 200,
+      };
+    }
+    if (testResult.status !== 'IN_PROGRESS') {
+      throw new BadRequestException('This test is not in progress.');
     }
 
-    // bandScore starts at 0; grading worker will update it asynchronously once
-    // all submissions for this testResult reach a terminal state
-    // (COMPLETED / FAILED).
+    const submitted = (body?.writingSubmissions ?? []).filter((item) =>
+      item.submissionText.trim(),
+    );
+    const tasks = await this.databaseService.writingTask.findMany({
+      where: {
+        idTest: testResult.idTest,
+        idWritingTask: { in: submitted.map((item) => item.idWritingTask) },
+      },
+      select: { idWritingTask: true, taskType: true },
+    });
+    if (tasks.length !== submitted.length) {
+      throw new BadRequestException('Invalid or duplicate writing task');
+    }
+    const taskMap = new Map(tasks.map((task) => [task.idWritingTask, task]));
+    const submittedCount = submitted.length;
+    const submissionsDetails: SubmissionDetail[] = submitted.map((item) => ({
+      ...item,
+      taskType: taskMap.get(item.idWritingTask)!.taskType,
+      aiDetailedFeedback: null,
+      score: null,
+    }));
     const bandScore = 0;
+    const finishedAt = new Date();
+
+    await this.databaseService.$transaction(async (tx) => {
+      const result = await tx.userTestResult.updateMany({
+        where: { idTestResult, idUser, status: 'IN_PROGRESS' },
+        data: {
+          status: 'FINISHED',
+          finishedAt,
+          bandScore,
+          totalQuestions: submittedCount,
+          writingDraft: Prisma.DbNull,
+        },
+      });
+      if (!result.count) throw new BadRequestException('This test is not in progress.');
+
+      const existing = await tx.userWritingSubmission.findMany({
+        where: { idTestResult },
+        orderBy: { submittedAt: 'desc' },
+        select: { idWritingSubmission: true, idWritingTask: true },
+      });
+      const retained: string[] = [];
+      for (const { idWritingTask, submissionText } of submitted) {
+        const previous = existing.find((item) => item.idWritingTask === idWritingTask);
+        const grading = {
+          submissionText,
+          gradingRevision: randomUUID(),
+          gradingDispatchPending: true,
+          aiGradingStatus: 'PENDING' as const,
+        };
+        const submission = previous
+          ? await tx.userWritingSubmission.update({
+              where: { idWritingSubmission: previous.idWritingSubmission },
+              data: {
+                ...grading,
+                aiOverallScore: null,
+                aiDetailedFeedback: Prisma.DbNull,
+                gradedAt: null,
+              },
+            })
+          : await tx.userWritingSubmission.create({
+              data: { ...grading, idUser, idTestResult, idWritingTask },
+            });
+        retained.push(submission.idWritingSubmission);
+      }
+      await tx.userWritingSubmission.deleteMany({
+        where: { idTestResult, idWritingSubmission: { notIn: retained } },
+      });
+    });
 
     const xpGained = await this.calculateXpGained(
       idUser,
@@ -974,18 +1077,8 @@ export class UserTestResultService {
       testResult.test.level,
       bandScore,
     );
-
     await this.handleXpAndStreak(idUser, xpGained);
-
-    const updatedResult = await this.databaseService.userTestResult.update({
-      where: { idTestResult },
-      data: {
-        status: 'FINISHED',
-        finishedAt: new Date(),
-        bandScore: bandScore,
-        totalQuestions: submittedCount,
-      },
-    });
+    await this.writingService.dispatchWritingGrading(idTestResult);
 
     // Mark daily study-planner task complete (best-effort)
     await this.markDailyTaskComplete(idUser, TestType.WRITING);
@@ -1015,7 +1108,7 @@ export class UserTestResultService {
           task2Score: 0,
         },
         submissions: submissionsDetails,
-        finishedAt: updatedResult.finishedAt,
+        finishedAt,
         submissionsCount: submittedCount,
       },
       status: 200,
@@ -1029,162 +1122,154 @@ export class UserTestResultService {
       part1Audio?: Express.Multer.File[];
       part2Audio?: Express.Multer.File[];
       part3Audio?: Express.Multer.File[];
-    },
-    body?: FinishTestSpeakingDto, // Nếu có logic gì thêm từ body
+    } = {},
+    _body?: FinishTestSpeakingDto,
   ) {
-    // 1. Validate và lấy thông tin Test kèm theo SpeakingTasks
     const testResult = await this.databaseService.userTestResult.findUnique({
-      where: { idTestResult },
-      include: {
-        test: {
-          include: {
-            speakingTasks: true,
-            _count: {
-              select: {
-                speakingTasks: true,
-              },
-            },
-          },
-        },
-      },
+      where: { idTestResult, idUser },
+      include: { test: { include: { speakingTasks: true } } },
     });
-
     if (!testResult) throw new NotFoundException('Test result not found');
-    if (testResult.idUser !== idUser) {
-      throw new BadRequestException(
-        'You do not have permission to finish this test',
-      );
+    if (testResult.test.testType !== TestType.SPEAKING) {
+      throw new BadRequestException('This endpoint is for Speaking tests only.');
+    }
+    if (testResult.status === 'FINISHED') {
+      return {
+        message: 'Speaking test already submitted.',
+        data: { idTestResult, finishedAt: testResult.finishedAt, bandScore: testResult.bandScore },
+        status: 200,
+      };
     }
     if (testResult.status !== 'IN_PROGRESS') {
       throw new BadRequestException('This test is not in progress.');
     }
-    if (testResult.test.testType !== TestType.SPEAKING) {
-      throw new BadRequestException(
-        'This endpoint is for Speaking tests only.',
-      );
-    }
 
     const tasks = testResult.test.speakingTasks;
-    if (!tasks || tasks.length === 0) {
-      throw new BadRequestException(
-        'This test configuration is missing speaking tasks.',
-      );
-    }
-
-    const partScores = [
-      { part: SpeakingPartType.PART1, score: 0 },
-      { part: SpeakingPartType.PART2, score: 0 },
-      { part: SpeakingPartType.PART3, score: 0 },
+    if (!tasks.length) throw new BadRequestException('This test is missing speaking tasks.');
+    const parts = [
+      { part: SpeakingPartType.PART1, file: files.part1Audio?.[0] },
+      { part: SpeakingPartType.PART2, file: files.part2Audio?.[0] },
+      { part: SpeakingPartType.PART3, file: files.part3Audio?.[0] },
     ];
-    const submissionsDetails: any[] = [];
-
-    const processPart = async (
-      partType: SpeakingPartType,
-      audioFiles?: Express.Multer.File[],
-    ) => {
-      const task = tasks.find((t) => t.part === partType);
-
-      if (audioFiles && audioFiles.length > 0 && task) {
-        const result = await this.speakingService.create(
-          {
-            idUser,
-            idSpeakingTask: task.idSpeakingTask,
-            idTestResult,
-            audioUrl: '', // Service upload sẽ xử lý cái này
-          },
-          audioFiles[0], // File audio
-        );
-
-        const score = 0;
-
-        const partIndex = partScores.findIndex((p) => p.part === partType);
-        if (partIndex !== -1) {
-          partScores[partIndex].score = score;
-        }
-
-        submissionsDetails.push({
-          part: partType,
-          idSpeakingSubmission: result.data?.id,
-          audioUrl: null,
-          transcript: null,
-          aiDetailedFeedback: null,
-          score: score,
-        });
-      }
-    };
-
-    await Promise.all([
-      processPart('PART1', files.part1Audio),
-      processPart('PART2', files.part2Audio),
-      processPart('PART3', files.part3Audio),
-    ]);
-
-    const totalScore = partScores.reduce((sum, p) => sum + p.score, 0);
-    const submittedPartsCount = submissionsDetails.length;
-    let bandScore: number;
-
-    const totalTasks = testResult.test._count.speakingTasks;
-
-    if (totalTasks > 0) {
-      bandScore = Math.round((totalScore / totalTasks) * 2) / 2;
-    } else {
-      bandScore = 0;
-    }
-
-    const xpGained = await this.calculateXpGained(
-      idUser,
-      testResult.idTest,
-      idTestResult,
-      testResult.test.level,
-      bandScore,
+    const uploads = await Promise.all(
+      parts.filter(({ file }) => file).map(async ({ part, file }) => {
+        const task = tasks.find((candidate) => candidate.part === part);
+        if (!task) throw new BadRequestException(`This test is missing ${part}.`);
+        return { idSpeakingTask: task.idSpeakingTask, audioUrl: await this.speakingService.uploadAudio(file!) };
+      }),
     );
 
-    // 5. Update Streak & XP
-    await this.handleXpAndStreak(idUser, xpGained);
+    const finishedAt = new Date();
+    const finalized = await this.databaseService.$transaction(async (tx) => {
+      const claimed = await tx.userTestResult.updateMany({
+        where: { idTestResult, idUser, status: 'IN_PROGRESS' },
+        data: { status: 'FINISHED', finishedAt, bandScore: 0 },
+      });
+      if (!claimed.count) return null;
 
-    // 6. Update Test Result Status
-    const updatedResult = await this.databaseService.userTestResult.update({
-      where: { idTestResult },
-      data: {
-        status: 'FINISHED',
-        finishedAt: new Date(),
-        bandScore: bandScore,
-        totalQuestions: submittedPartsCount,
-      },
+      const previous = await tx.userSpeakingSubmission.findMany({
+        where: { idTestResult, idUser },
+        orderBy: [{ submittedAt: 'desc' }, { idSpeakingSubmission: 'desc' }],
+      });
+      const retained: ((typeof previous)[number] & { part: SpeakingPartType })[] = [];
+      for (const task of tasks) {
+        const existing = previous.find(({ idSpeakingTask }) => idSpeakingTask === task.idSpeakingTask);
+        const upload = uploads.find(({ idSpeakingTask }) => idSpeakingTask === task.idSpeakingTask);
+        if (!upload && (!existing || uploads.length)) continue;
+
+        if (existing && !upload && (existing.aiGradingStatus === 'COMPLETED' || existing.aiGradingStatus === 'FAILED')) {
+          retained.push({ ...existing, part: task.part });
+          continue;
+        }
+
+        const grading = {
+          gradingRevision: randomUUID(),
+          gradingDispatchPending: true,
+          aiGradingStatus: 'PENDING' as const,
+          aiOverallScore: null,
+          aiDetailedFeedback: Prisma.DbNull,
+          gradedAt: null,
+        };
+        const stored = existing
+          ? await tx.userSpeakingSubmission.update({
+              where: { idSpeakingSubmission: existing.idSpeakingSubmission },
+              data: {
+                ...grading,
+                ...(upload && { audioUrl: upload.audioUrl, transcript: null }),
+              },
+            })
+          : await tx.userSpeakingSubmission.create({
+              data: { ...grading, idUser, idTestResult, ...upload! },
+            });
+        retained.push({ ...stored, part: task.part });
+      }
+
+      await tx.userSpeakingSubmission.deleteMany({
+        where: {
+          idTestResult,
+          idSpeakingSubmission: { notIn: retained.map(({ idSpeakingSubmission }) => idSpeakingSubmission) },
+        },
+      });
+      const score = retained.reduce((sum, row) => sum + (row.aiGradingStatus === 'COMPLETED' ? row.aiOverallScore ?? 0 : 0), 0);
+      const bandScore = retained.length && retained.every((row) => row.aiGradingStatus !== 'PENDING')
+        ? Math.round((score / retained.length) * 2) / 2
+        : 0;
+      await tx.userTestResult.update({
+        where: { idTestResult },
+        data: { totalQuestions: retained.length, bandScore },
+      });
+      return { submissions: retained, bandScore };
     });
 
-    // Mark daily study-planner task complete (best-effort)
-    await this.markDailyTaskComplete(idUser, TestType.SPEAKING);
+    if (!finalized) {
+      const current = await this.databaseService.userTestResult.findUniqueOrThrow({ where: { idTestResult, idUser } });
+      if (current.status !== 'FINISHED') throw new BadRequestException('This test is not in progress.');
+      return {
+        message: 'Speaking test already submitted.',
+        data: { idTestResult, finishedAt: current.finishedAt, bandScore: current.bandScore },
+        status: 200,
+      };
+    }
 
-    // Hook C: enqueue per-part (PART1/PART2/PART3) tracking. Worker picks up after grading ready.
-    try {
-      await this.rabbitMQService.publishGradingTrackPerf({
-        type: 'track_question_type_performance',
-        idUser,
-        idTestResult,
-        skillType: 'SPEAKING',
-        enqueuedAt: new Date().toISOString(),
-      });
-    } catch (error) {
-      this.logger.error(`Failed to enqueue track_perf for speaking user ${idUser}`, error);
+    await this.speakingService.dispatchSpeakingGrading(idTestResult);
+    const { bandScore, submissions } = finalized;
+    const xpGained = await this.calculateXpGained(idUser, testResult.idTest, idTestResult, testResult.test.level, bandScore);
+    await this.handleXpAndStreak(idUser, xpGained);
+    await this.markDailyTaskComplete(idUser, TestType.SPEAKING);
+    if (submissions.length) {
+      try {
+        await this.rabbitMQService.publishGradingTrackPerf({
+          type: 'track_question_type_performance',
+          idUser,
+          idTestResult,
+          skillType: 'SPEAKING',
+          enqueuedAt: new Date().toISOString(),
+        });
+      } catch (error) {
+        this.logger.error(`Failed to enqueue track_perf for speaking user ${idUser}`, error);
+      }
     }
 
     return {
-      message: 'Speaking test finished and graded successfully!',
+      message: 'Speaking test submitted.',
       data: {
         idTestResult,
         xpGained,
         bandScore,
-        breakdown: partScores.reduce(
-          (acc, p) => {
-            acc[p.part] = p.score;
-            return acc;
-          },
-          {} as Record<string, number>,
-        ),
-        submissions: submissionsDetails,
-        finishedAt: updatedResult.finishedAt,
-        submissionsCount: submittedPartsCount,
+        breakdown: Object.fromEntries(parts.map(({ part }) => [
+          part,
+          submissions.find((row) => row.part === part)?.aiOverallScore ?? 0,
+        ])),
+        submissions: submissions.map((row) => ({
+          part: row.part,
+          idSpeakingSubmission: row.idSpeakingSubmission,
+          audioUrl: row.audioUrl,
+          transcript: row.transcript,
+          aiDetailedFeedback: row.aiDetailedFeedback,
+          score: row.aiOverallScore,
+        })),
+        finishedAt,
+        submissionsCount: submissions.length,
       },
       status: 200,
     };
@@ -1198,7 +1283,7 @@ export class UserTestResultService {
    */
   async getResultBreakdown(idTestResult: string, idUser: string) {
     const testResult = await this.databaseService.userTestResult.findFirst({
-      where: { idTestResult, idUser },
+      where: { idTestResult, idUser, status: TestStatus.FINISHED },
       include: { test: { select: { testType: true } } },
     });
     if (!testResult) {
@@ -1289,8 +1374,7 @@ export class UserTestResultService {
     };
     const taskType = skillMap[testType];
     if (!taskType) return;
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const today = getStudyDay();
     try {
       await this.databaseService.userDailyTaskCompletion.upsert({
         where: {
@@ -1302,6 +1386,7 @@ export class UserTestResultService {
       this.logger.log(`[markDailyTaskComplete] upserted ${taskType} for ${idUser} on ${today.toISOString().split('T')[0]}`);
       // Invalidate study-planner weekly cache so next /study-planner/plan picks up the change.
       // Match keys used by StudyPlannerService (line 900-904).
+      await this.cache.del(`proficiency:${idUser}`);
       await this.cache.del(`weekly:${idUser}:0`);
       await this.cache.del(`weekly:${idUser}:1`);
       await this.cache.del(`study-plan:${idUser}:6`);

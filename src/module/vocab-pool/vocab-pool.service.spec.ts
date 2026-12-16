@@ -117,4 +117,23 @@ describe('VocabPoolService', () => {
       expect(result.isVerified).toBe(true);
     });
   });
+
+  describe('bulkImport & generateTemplate', () => {
+    it('generates a valid excel template buffer', () => {
+      const buffer = service.generateTemplate();
+      expect(Buffer.isBuffer(buffer)).toBe(true);
+      expect(buffer.length).toBeGreaterThan(0);
+    });
+
+    it('imports rows from generated template buffer', async () => {
+      const buffer = service.generateTemplate();
+      db.vocabSeed.findUnique.mockResolvedValue(null);
+      db.vocabSeed.create.mockResolvedValue({ idSeed: 'new-id' });
+
+      const result = await service.bulkImport(buffer);
+      expect(result.total).toBe(5);
+      expect(result.imported).toBe(5);
+      expect(result.errors.length).toBe(0);
+    });
+  });
 });

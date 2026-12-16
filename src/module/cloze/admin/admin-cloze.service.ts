@@ -1,4 +1,6 @@
-import { Injectable, BadRequestException, Logger } from '@nestjs/common';
+import { Injectable, BadRequestException, ConflictException, Logger } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { lockClozePassage } from '../lock-passage';
 import { DatabaseService } from '../../../database/database.service';
 import { CloudinaryService } from '../../../cloudinary/cloudinary.service';
 import { CreatePassageDto } from '../dto/create-passage.dto';
@@ -20,37 +22,33 @@ export class AdminClozeService {
   ) {}
 
   async createPassage(dto: CreatePassageDto, file?: Express.Multer.File) {
-    if (!file) {
-      throw new BadRequestException('Image is required for new passage');
+    const blanks = this.parseBlanks(dto.blanks);
+    this.validatePlaceholders(dto.passageText, blanks);
+
+    let imageUrl: string | null = dto.imageUrl ?? null;
+    if (file) {
+      const uploadResult = await this.cloudinaryService.uploadFile(
+        file,
+        'cloze/illustrations',
+        'image',
+      );
+      imageUrl = uploadResult.secure_url;
     }
 
-    // Multipart FormData: parse JSON-string blanks back to array (DTO @Transform
-    // is not applied in the multipart body path with the global ValidationPipe).
-    const blanksRaw: unknown = typeof (dto as any).blanks === 'string'
-      ? JSON.parse((dto as any).blanks as string)
-      : dto.blanks;
-    const blanks: BlankInput[] = this.parseBlanks(blanksRaw as any);
-
-    this.validatePlaceholders(dto.passageText, blanks);
-    await this.validateVocabSeeds(blanks);
-
-    const uploadResult = await this.cloudinaryService.uploadFile(
-      file,
-      'cloze/illustrations',
-      'image',
-    );
-
-    return this.db.clozePassage.create({
-      data: {
-        title: dto.title,
-        passageText: dto.passageText,
-        idTopic: dto.idTopic ?? null,
-        difficulty: dto.difficulty ?? 1,
-        imageUrl: uploadResult.secure_url,
-        createdBy: 'ADMIN',
-        blanks: { create: blanks },
-      },
-      include: { blanks: true },
+    return this.db.$transaction(async (tx) => {
+      await this.validateVocabSeeds(tx, blanks);
+      return tx.clozePassage.create({
+        data: {
+          title: dto.title,
+          passageText: dto.passageText,
+          idTopic: dto.idTopic ?? null,
+          difficulty: dto.difficulty ?? 1,
+          imageUrl,
+          createdBy: 'ADMIN',
+          blanks: { create: blanks },
+        },
+        include: { blanks: true },
+      });
     });
   }
 
@@ -59,64 +57,87 @@ export class AdminClozeService {
     dto: UpdatePassageDto,
     file?: Express.Multer.File,
   ) {
-    const existing = await this.db.clozePassage.findUnique({
-      where: { idClozePassage },
-      include: { blanks: true },
-    });
-    if (!existing) {
-      throw new BadRequestException(`Passage ${idClozePassage} not found`);
-    }
+    const blanks = dto.blanks === undefined ? undefined : this.parseBlanks(dto.blanks);
+    const uploadedUrl = file
+      ? (await this.cloudinaryService.uploadFile(file, 'cloze/illustrations', 'image')).secure_url
+      : undefined;
+    const imageUrl = uploadedUrl ?? (dto.imageRemoved ? null : dto.imageUrl);
 
-    if (dto.passageText || dto.blanks) {
-      const text = dto.passageText ?? existing.passageText;
-      const blanks = dto.blanks
-        ? this.parseBlanks(dto.blanks)
-        : existing.blanks.map((b) => ({
-            position: b.position,
-            idVocabSeed: b.idVocabSeed ?? undefined,
-            correctAnswer: b.correctAnswer ?? undefined,
-          }));
-      this.validatePlaceholders(text, blanks);
-      await this.validateVocabSeeds(blanks);
-    }
+    let previousImage: string | null = null;
+    try {
+      const result = await this.db.$transaction(async (tx) => {
+        await lockClozePassage(tx, idClozePassage);
+        const existing = await tx.clozePassage.findUnique({
+          where: { idClozePassage },
+          include: { blanks: true },
+        });
+        if (!existing) {
+          throw new BadRequestException(`Passage ${idClozePassage} not found`);
+        }
 
-    let newImageUrl: string | undefined;
-    if (file) {
-      const uploadResult = await this.cloudinaryService.uploadFile(
-        file,
-        'cloze/illustrations',
-        'image',
-      );
-      newImageUrl = uploadResult.secure_url;
-
-      // Best-effort cleanup of the old image. Failure here must not block
-      // persisting the new one — image content is regenerable from source.
-      if (existing.imageUrl) {
-        const publicId = this.extractCloudinaryPublicId(existing.imageUrl);
-        if (publicId) {
-          try {
-            await this.cloudinaryService.deleteFile(publicId);
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            this.logger.warn(
-              `Failed to delete old image ${existing.imageUrl}: ${msg}`,
-            );
+        const passageText = dto.passageText ?? existing.passageText;
+        this.validatePlaceholders(passageText, blanks ?? existing.blanks);
+        const before = new Map(existing.blanks.map((blank) => [blank.position, blank]));
+        const after = new Map(blanks?.map((blank) => [blank.position, blank]));
+        const removed = blanks ? existing.blanks.filter((blank) => !after.has(blank.position)) : [];
+        const added = blanks?.filter((blank) => !before.has(blank.position)) ?? [];
+        const changed = blanks?.flatMap((blank) => {
+          const prior = before.get(blank.position);
+          if (!prior) return [];
+          const sameAnswer = (prior.correctAnswer ?? null) === blank.correctAnswer;
+          const sameSeed = (prior.idVocabSeed ?? null) === blank.idVocabSeed;
+          return sameAnswer && sameSeed ? [] : [{ where: { idClozeBlank: prior.idClozeBlank }, data: blank }];
+        }) ?? [];
+        const changesBlanks = removed.length || added.length || changed.length;
+        if (passageText !== existing.passageText || changesBlanks) {
+          const historicalAttempt = await tx.clozeAttempt.findFirst({
+            where: { idClozePassage },
+            select: { idClozeAttempt: true },
+          });
+          if (historicalAttempt) {
+            throw new ConflictException('This passage has attempts. Create a new passage to change its text or answers.');
           }
         }
-      }
-    }
+        if (changesBlanks) await this.validateVocabSeeds(tx, blanks ?? []);
 
-    return this.db.clozePassage.update({
-      where: { idClozePassage },
-      data: {
-        ...(dto.title !== undefined && { title: dto.title }),
-        ...(dto.passageText !== undefined && { passageText: dto.passageText }),
-        ...(dto.idTopic !== undefined && { idTopic: dto.idTopic }),
-        ...(dto.difficulty !== undefined && { difficulty: dto.difficulty }),
-        ...(newImageUrl !== undefined && { imageUrl: newImageUrl }),
-      },
-      include: { blanks: true },
-    });
+        previousImage = existing.imageUrl;
+        return tx.clozePassage.update({
+          where: { idClozePassage },
+          data: {
+            title: dto.title,
+            passageText: dto.passageText,
+            idTopic: dto.idTopic,
+            difficulty: dto.difficulty,
+            imageUrl,
+            ...(changesBlanks && {
+              blanks: {
+                deleteMany: { idClozeBlank: { in: removed.map((blank) => blank.idClozeBlank) } },
+                update: changed,
+                create: added,
+              },
+            }),
+          },
+          include: { blanks: true },
+        });
+      });
+      if (imageUrl !== undefined && previousImage !== imageUrl) {
+        await this.deleteImage(previousImage);
+      }
+      return result;
+    } catch (error) {
+      if (uploadedUrl) await this.deleteImage(uploadedUrl);
+      throw error;
+    }
+  }
+
+  private async deleteImage(imageUrl: string | null) {
+    const publicId = imageUrl && this.extractCloudinaryPublicId(imageUrl);
+    if (!publicId) return;
+    try {
+      await this.cloudinaryService.deleteFile(publicId);
+    } catch (error) {
+      this.logger.warn(`Failed to delete Cloze illustration ${publicId}: ${String(error)}`);
+    }
   }
 
   async softDeletePassage(idClozePassage: string) {
@@ -127,15 +148,17 @@ export class AdminClozeService {
     });
   }
 
-  private parseBlanks(input: unknown): BlankInput[] {
-    if (typeof input === 'string') {
-      const parsed = JSON.parse(input);
-      if (!Array.isArray(parsed)) {
-        throw new BadRequestException('blanks must be an array');
-      }
-      return parsed as BlankInput[];
+  private parseBlanks(input: BlankInput[]) {
+    if (!Array.isArray(input) || input.length === 0) {
+      throw new BadRequestException('At least one blank is required');
     }
-    return input as BlankInput[];
+    return input.map(({ position, idVocabSeed, correctAnswer }) => {
+      const answer = correctAnswer?.trim() || null;
+      if (!idVocabSeed && !answer) {
+        throw new BadRequestException(`Blank ${position} needs an answer or a vocabulary seed`);
+      }
+      return { position, idVocabSeed: idVocabSeed ?? null, correctAnswer: answer };
+    });
   }
 
   /**
@@ -152,15 +175,20 @@ export class AdminClozeService {
     return match[1];
   }
 
-  private validatePlaceholders(text: string, blanks: BlankInput[]) {
+  private validatePlaceholders(text: string, blanks: { position: number }[]) {
     const placeholders = new Set<number>();
-    const re = /\{\{(\d+)\}\}/g;
+    const re = /\{\{\s*(\d+)\s*\}\}/g;
     let match: RegExpExecArray | null;
     while ((match = re.exec(text)) !== null) {
-      placeholders.add(parseInt(match[1], 10));
+      const position = Number(match[1]);
+      if (position < 1 || placeholders.has(position)) {
+        throw new BadRequestException('Each placeholder must have a unique positive position');
+      }
+      placeholders.add(position);
     }
     const expected = new Set(blanks.map((b) => b.position));
     if (
+      expected.size !== blanks.length ||
       placeholders.size !== expected.size ||
       ![...placeholders].every((p) => expected.has(p))
     ) {
@@ -170,25 +198,21 @@ export class AdminClozeService {
     }
   }
 
-  private async validateVocabSeeds(blanks: BlankInput[]) {
+  private async validateVocabSeeds(tx: Prisma.TransactionClient, blanks: { idVocabSeed: string | null }[]) {
     for (const b of blanks) {
-      if (!b.idVocabSeed && !b.correctAnswer) {
-        throw new BadRequestException(
-          `Blank ${b.position} needs either idVocabSeed or correctAnswer`,
-        );
-      }
       if (b.idVocabSeed) {
-        const seed = await this.db.vocabSeed.findUnique({
+        const seed = await tx.vocabSeed.findUnique({
           where: { idSeed: b.idVocabSeed },
-          select: { isVerified: true },
+          select: { idSeed: true, isVerified: true },
         });
         if (!seed) {
           throw new BadRequestException(`VocabSeed ${b.idVocabSeed} not found`);
         }
         if (!seed.isVerified) {
-          throw new BadRequestException(
-            `VocabSeed ${b.idVocabSeed} is not verified (isVerified=false)`,
-          );
+          await tx.vocabSeed.update({
+            where: { idSeed: seed.idSeed },
+            data: { isVerified: true },
+          });
         }
       }
     }
@@ -208,6 +232,7 @@ export class AdminClozeService {
             position: true,
             correctAnswer: true,
             idVocabSeed: true,
+            vocabSeed: { select: { word: true } },
           },
         },
       },
@@ -227,6 +252,7 @@ export class AdminClozeService {
             position: true,
             correctAnswer: true,
             idVocabSeed: true,
+            vocabSeed: { select: { word: true } },
           },
         },
       },

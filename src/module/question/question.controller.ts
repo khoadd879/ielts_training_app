@@ -1,5 +1,9 @@
+import { Role } from '@prisma/client';
+import { RolesGuard } from 'src/common/guards/roles.guard';
+import { Roles } from 'src/common/decorators/roles.decorator';
 import {
   Controller,
+  UseGuards,
   Get,
   Post,
   Body,
@@ -33,11 +37,15 @@ export class QuestionController {
     return this.questionService.createManyQuestions(dto.questions);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN, Role.GIAOVIEN)
   @Get('find-by-question-group/:idQuestionGroup')
   findByQuestionGroup(@Param('idQuestionGroup') idQuestionGroup: string) {
     return this.questionService.findByQuestionGroup(idQuestionGroup);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN, Role.GIAOVIEN)
   @Get('find-by-id/:idQuestion')
   findById(@Param('idQuestion') idQuestion: string) {
     return this.questionService.findById(idQuestion);

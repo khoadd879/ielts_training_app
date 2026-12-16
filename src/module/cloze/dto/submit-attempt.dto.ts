@@ -1,4 +1,4 @@
-import { IsArray, IsString, IsNotEmpty, ValidateNested, IsUUID } from 'class-validator';
+import { IsArray, IsString, MaxLength, ValidateNested, IsUUID } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class AnswerDto {
@@ -6,7 +6,7 @@ export class AnswerDto {
   idClozeBlank: string;
 
   @IsString()
-  @IsNotEmpty()
+  @MaxLength(500)
   userAnswer: string;
 }
 

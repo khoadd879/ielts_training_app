@@ -33,6 +33,20 @@ $ cp .env.example .env
 
 ## Compile and run the project
 
+With RabbitMQ and the configured database already running, `npm run dev` from the backend directory starts NestJS in watch mode, the grading worker, and the local Writing and Speaking models. Install the backend and worker dependencies and build `ai-workers/shared` first. For Writing, the launcher uses `../training-workspace/.venv` when available. Set `WRITING_MODEL_PYTHON` to select another interpreter. See [Writing model setup](DOCKER-ARCHITECTURE.md#chấm-writing-bằng-model-nội-bộ).
+
+For hybrid Speaking, install the acoustic service dependencies once from the backend directory:
+
+```bash
+python3 -m venv ../audio-pron-service/.venv
+../audio-pron-service/.venv/bin/python -m pip install -r ../audio-pron-service/requirements.txt
+npm run dev
+```
+
+The acoustic service needs the cached `facebook/wav2vec2-base-960h` files and `../training-workspace/outputs/wav2vec2-ielts-pron/best_acoustic_model.pt`. The launcher waits for the local health check on port `8002` before starting the worker. If startup fails, Speaking uses transcript-only scoring. Set `AUDIO_PRON_SERVICE_URL` in `ai-workers/.env` to use an acoustic service that is already running.
+
+`npm run start:dev` starts the API by itself.
+
 ```bash
 $ docker-compose up --build
 ```

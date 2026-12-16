@@ -20,17 +20,23 @@ describe('ClozeService', () => {
       },
       clozeAttempt: {
         create: jest.fn(),
+        findFirst: jest.fn(),
         findUnique: jest.fn(),
         update: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       clozeBlankResult: {
         upsert: jest.fn(),
+        createMany: jest.fn(),
       },
       vocabSeed: {
         findUnique: jest.fn(),
       },
       $transaction: txMock,
+      $queryRaw: jest.fn(),
     } as unknown as jest.Mocked<DatabaseService>;
+
+    txMock.mockImplementation(async (fn) => fn(db));
 
     vocabularyService = { applySm2ForSeed: jest.fn().mockResolvedValue(undefined) };
 
@@ -80,24 +86,31 @@ describe('ClozeService', () => {
   });
 
   describe('getPassageDetail', () => {
-    it('returns passage with blanks (without correctAnswer field)', async () => {
+    it('returns passage with blanks (without correctAnswer field) and generates wordBank', async () => {
       const mockPassage = {
         idClozePassage: 'p1',
         title: 'Test',
         isActive: true,
-        blanks: [{ idClozeBlank: 'b1', position: 1 }],
+        blanks: [{ idClozeBlank: 'b1', position: 1, correctAnswer: 'evidence' }],
       };
       (db.clozePassage.findUnique as jest.Mock).mockResolvedValue(mockPassage);
 
       const result = await service.getPassageDetail('p1');
 
-      expect(result).toEqual(mockPassage);
+      expect(result.idClozePassage).toBe('p1');
+      expect(result.blanks).toEqual([{ idClozeBlank: 'b1', position: 1 }]);
+      expect(result.wordBank).toEqual(['evidence']);
       expect(db.clozePassage.findUnique).toHaveBeenCalledWith({
         where: { idClozePassage: 'p1' },
         include: {
           topic: { select: { idTopic: true, nameTopic: true } },
           blanks: {
-            select: { idClozeBlank: true, position: true },
+            select: {
+              idClozeBlank: true,
+              position: true,
+              correctAnswer: true,
+              vocabSeed: { select: { word: true } },
+            },
             orderBy: { position: 'asc' },
           },
         },
@@ -138,6 +151,7 @@ describe('ClozeService', () => {
         startedAt: new Date(),
       };
       (db.clozePassage.findUnique as jest.Mock).mockResolvedValue(mockPassage);
+      (db.clozeAttempt.findFirst as jest.Mock).mockResolvedValue(null);
       (db.clozeAttempt.create as jest.Mock).mockResolvedValue(mockAttempt);
 
       const result = await service.startAttempt('u1', 'p1');
@@ -153,6 +167,64 @@ describe('ClozeService', () => {
     it('throws NotFoundException if passage missing or inactive', async () => {
       (db.clozePassage.findUnique as jest.Mock).mockResolvedValue(null);
       await expect(service.startAttempt('u1', 'bad')).rejects.toThrow(NotFoundException);
+    });
+
+    it('returns existing unfinished attempt when within dedup window', async () => {
+      const mockPassage = {
+        idClozePassage: 'p1',
+        isActive: true,
+        blanks: [
+          { idClozeBlank: 'b1', position: 1 },
+          { idClozeBlank: 'b2', position: 2 },
+        ],
+      };
+      const recentAttempt = {
+        idClozeAttempt: 'existing-a',
+        idUser: 'u1',
+        idClozePassage: 'p1',
+        totalBlanks: 2,
+        startedAt: new Date(),
+        finishedAt: null,
+      };
+      (db.clozePassage.findUnique as jest.Mock).mockResolvedValue(mockPassage);
+      (db.clozeAttempt.findFirst as jest.Mock).mockResolvedValue(recentAttempt);
+
+      const result = await service.startAttempt('u1', 'p1');
+
+      expect(result.idClozeAttempt).toBe('existing-a');
+      expect(db.clozeAttempt.create).not.toHaveBeenCalled();
+      // Dedupe window: 10s, only idUser+idClozePassage+finishedAt-null+startedAt>=now-10s
+      expect(db.clozeAttempt.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            idUser: 'u1',
+            idClozePassage: 'p1',
+            finishedAt: null,
+            startedAt: expect.objectContaining({ gte: expect.any(Date) }),
+          }),
+          orderBy: { startedAt: 'desc' },
+        }),
+      );
+    });
+
+    it('creates new attempt when prior attempt finished (outside dedup)', async () => {
+      const mockPassage = {
+        idClozePassage: 'p1',
+        isActive: true,
+        blanks: [{ idClozeBlank: 'b1', position: 1 }],
+      };
+      (db.clozePassage.findUnique as jest.Mock).mockResolvedValue(mockPassage);
+      // No unfinished attempt within window → findFirst returns null → create runs.
+      (db.clozeAttempt.findFirst as jest.Mock).mockResolvedValue(null);
+      (db.clozeAttempt.create as jest.Mock).mockResolvedValue({
+        idClozeAttempt: 'fresh-a',
+        totalBlanks: 1,
+      });
+
+      const result = await service.startAttempt('u1', 'p1');
+
+      expect(result.idClozeAttempt).toBe('fresh-a');
+      expect(db.clozeAttempt.create).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -185,13 +257,7 @@ describe('ClozeService', () => {
 
     beforeEach(() => {
       (db.clozeAttempt.findUnique as jest.Mock).mockResolvedValue(mockAttempt);
-      // $transaction executes the callback with a transactional client
-      (db.$transaction as jest.Mock).mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) =>
-        fn({
-          clozeBlankResult: { upsert: jest.fn().mockResolvedValue({}) },
-          clozeAttempt: { update: jest.fn().mockResolvedValue({}) },
-        }),
-      );
+
     });
 
     it('grades correct answers (case-insensitive, trimmed)', async () => {
@@ -202,7 +268,7 @@ describe('ClozeService', () => {
         ],
       };
 
-      const result = await service.submitAttempt('a1', dto);
+      const result = await service.submitAttempt('a1', 'u1', dto);
 
       expect(result.correctCount).toBe(2);
       expect(result.totalBlanks).toBe(2);
@@ -220,7 +286,7 @@ describe('ClozeService', () => {
         ],
       };
 
-      const result = await service.submitAttempt('a1', dto);
+      const result = await service.submitAttempt('a1', 'u1', dto);
 
       expect(result.correctCount).toBe(1);
       expect(result.results[0].isCorrect).toBe(false);
@@ -235,7 +301,7 @@ describe('ClozeService', () => {
         ],
       };
 
-      await service.submitAttempt('a1', dto);
+      await service.submitAttempt('a1', 'u1', dto);
 
       expect(vocabularyService.applySm2ForSeed).toHaveBeenCalledWith('u1', 'vs1', 5);
       expect(vocabularyService.applySm2ForSeed).toHaveBeenCalledWith('u1', 'vs2', 2);
@@ -248,21 +314,36 @@ describe('ClozeService', () => {
         answers: [{ idClozeBlank: 'b1', userAnswer: 'cat' }],
       };
 
-      await expect(service.submitAttempt('a1', dto)).resolves.toBeDefined();
+      await expect(service.submitAttempt('a1', 'u1', dto)).resolves.toBeDefined();
     });
 
-    it('skips unknown blank ids gracefully', async () => {
-      const dto = {
-        answers: [
-          { idClozeBlank: 'b-unknown', userAnswer: 'x' },
-          { idClozeBlank: 'b1', userAnswer: 'cat' },
-        ],
-      };
-
-      const result = await service.submitAttempt('a1', dto);
-
-      expect(result.results).toHaveLength(1);
+    it('records unanswered blanks as wrong', async () => {
+      const result = await service.submitAttempt('a1', 'u1', {
+        answers: [{ idClozeBlank: 'b1', userAnswer: 'cat' }],
+      });
       expect(result.correctCount).toBe(1);
+      expect(result.results).toContainEqual(expect.objectContaining({
+        idClozeBlank: 'b2', userAnswer: '', isCorrect: false,
+      }));
+    });
+
+    it.each(['b-unknown', 'b1'])('rejects invalid or duplicate blank ID %s', async (idClozeBlank) => {
+      await expect(service.submitAttempt('a1', 'u1', {
+        answers: [{ idClozeBlank: 'b1', userAnswer: 'cat' }, { idClozeBlank, userAnswer: 'cat' }],
+      })).rejects.toThrow(BadRequestException);
+      expect(db.clozeBlankResult.createMany).not.toHaveBeenCalled();
+    });
+
+    it('does not write results or award mastery when the claim loses', async () => {
+      (db.clozeAttempt.updateMany as jest.Mock).mockResolvedValue({ count: 0 });
+      await expect(service.submitAttempt('a1', 'u1', { answers: [] })).rejects.toThrow(BadRequestException);
+      expect(db.clozeBlankResult.createMany).not.toHaveBeenCalled();
+      expect(vocabularyService.applySm2ForSeed).not.toHaveBeenCalled();
+    });
+
+    it('rejects reading and submitting another learner’s attempt', async () => {
+      await expect(service.getAttempt('a1', 'u2')).rejects.toThrow(NotFoundException);
+      await expect(service.submitAttempt('a1', 'u2', { answers: [] })).rejects.toThrow(NotFoundException);
     });
 
     it('throws BadRequestException if attempt already finished', async () => {
@@ -272,7 +353,7 @@ describe('ClozeService', () => {
       });
 
       await expect(
-        service.submitAttempt('a1', { answers: [{ idClozeBlank: 'b1', userAnswer: 'x' }] }),
+        service.submitAttempt('a1', 'u1', { answers: [{ idClozeBlank: 'b1', userAnswer: 'x' }] }),
       ).rejects.toThrow(BadRequestException);
     });
   });
@@ -281,19 +362,20 @@ describe('ClozeService', () => {
     it('returns attempt with passage + results', async () => {
       const mockAttempt = {
         idClozeAttempt: 'a1',
+        idUser: 'u1',
         passage: { idClozePassage: 'p1', title: 'T', passageText: 'X' },
         results: [{ idClozeBlank: 'b1', blank: { position: 1 } }],
       };
       (db.clozeAttempt.findUnique as jest.Mock).mockResolvedValue(mockAttempt);
 
-      const result = await service.getAttempt('a1');
+      const result = await service.getAttempt('a1', 'u1');
 
       expect(result).toEqual(mockAttempt);
     });
 
     it('throws NotFoundException if attempt missing', async () => {
       (db.clozeAttempt.findUnique as jest.Mock).mockResolvedValue(null);
-      await expect(service.getAttempt('x')).rejects.toThrow(NotFoundException);
+      await expect(service.getAttempt('x', 'u1')).rejects.toThrow(NotFoundException);
     });
   });
 });

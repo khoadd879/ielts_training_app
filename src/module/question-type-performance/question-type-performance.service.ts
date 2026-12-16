@@ -1,4 +1,5 @@
-import { Injectable } from '@nestjs/common';
+import { ConflictException, Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { DatabaseService } from 'src/database/database.service';
 
 type SkillType = 'READING' | 'LISTENING' | 'WRITING' | 'SPEAKING';
@@ -112,41 +113,34 @@ export class QuestionTypePerformanceService {
     }
   }
 
-  /**
-   * Public HTTP entry for ai-grading-worker. Polls until all submissions for
-   * the testResult reach a terminal grading state, then runs tracking.
-   * Avoids duplicate calls within 10s.
-   */
   async trackFromWorker(idUser: string, idTestResult: string, skillType: SkillType) {
     if (skillType !== 'WRITING' && skillType !== 'SPEAKING') {
-      // Reading/Listening are tracked synchronously in submitReadingListeningTest;
-      // workers should not call for those.
       return { skipped: true, reason: 'sync path' };
     }
 
-    const deadline = Date.now() + 60_000; // 60s max wait
-    while (Date.now() < deadline) {
-      const ready = await this.allSubmissionsGraded(idTestResult, skillType);
-      if (ready) break;
-      await new Promise((r) => setTimeout(r, 2000));
-    }
-    await this.trackQuestionTypePerformance(idUser, idTestResult, skillType);
-    return { ok: true };
-  }
-
-  private async allSubmissionsGraded(idTestResult: string, skillType: 'WRITING' | 'SPEAKING'): Promise<boolean> {
-    if (skillType === 'WRITING') {
-      const pending = await this.db.userWritingSubmission.count({
-        where: { idTestResult, aiGradingStatus: { in: ['PENDING', 'GRADING'] } },
+    return this.db.$transaction(async (tx) => {
+      const claim = await tx.userTestResult.updateMany({
+        where: {
+          idUser,
+          idTestResult,
+          status: 'FINISHED',
+          test: { testType: skillType },
+          gradingPerformanceTrackedAt: null,
+        },
+        data: { gradingPerformanceTrackedAt: new Date() },
       });
-      const total = await this.db.userWritingSubmission.count({ where: { idTestResult } });
-      return total > 0 && pending === 0;
-    }
-    const pending = await this.db.userSpeakingSubmission.count({
-      where: { idTestResult, aiGradingStatus: { in: ['PENDING', 'GRADING'] } },
+      if (!claim.count) return { skipped: true };
+
+      const where = { idTestResult, aiGradingStatus: { in: ['PENDING', 'GRADING'] as Prisma.EnumGradingStatusFilter['in'] } };
+      const pending = skillType === 'WRITING'
+        ? await tx.userWritingSubmission.count({ where })
+        : await tx.userSpeakingSubmission.count({ where });
+      if (pending) throw new ConflictException('Grading is in progress');
+
+      if (skillType === 'WRITING') await this.trackWriting(idUser, idTestResult, tx);
+      else await this.trackSpeaking(idUser, idTestResult, tx);
+      return { ok: true };
     });
-    const total = await this.db.userSpeakingSubmission.count({ where: { idTestResult } });
-    return total > 0 && pending === 0;
   }
 
   /** Group userAnswer rows by answerType, upsert QuestionTypePerformance. */
@@ -216,8 +210,8 @@ export class QuestionTypePerformanceService {
   }
 
   /** Group UserWritingSubmission by WritingTask.taskType (TASK1/TASK2), upsert. */
-  private async trackWriting(userId: string, testResultId: string) {
-    const submissions = await this.db.userWritingSubmission.findMany({
+  private async trackWriting(userId: string, testResultId: string, db: Prisma.TransactionClient = this.db) {
+    const submissions = await db.userWritingSubmission.findMany({
       where: { idTestResult: testResultId, idUser: userId, aiGradingStatus: 'COMPLETED' },
       include: { writingTask: { select: { taskType: true } } },
     });
@@ -235,14 +229,7 @@ export class QuestionTypePerformanceService {
     for (const [taskType, agg] of grouped.entries()) {
       const avgScore = agg.count > 0 ? agg.totalScore / agg.count : 0;
       const errRate = normalizeErrorRate(avgScore, 'WRITING');
-      const existing = await this.db.questionTypePerformance.findUnique({
-        where: {
-          idUser_skillType_questionType: { idUser: userId, skillType: 'WRITING', questionType: taskType },
-        },
-      });
-      const newTotalAttempts = (existing?.totalAttempts ?? 0) + agg.count;
-      const newCorrectCount = Math.round((1 - errRate) * newTotalAttempts); // synthetic "correct" from error rate
-      await this.db.questionTypePerformance.upsert({
+      await db.questionTypePerformance.upsert({
         where: {
           idUser_skillType_questionType: { idUser: userId, skillType: 'WRITING', questionType: taskType },
         },
@@ -266,8 +253,8 @@ export class QuestionTypePerformanceService {
   }
 
   /** Group UserSpeakingSubmission by SpeakingTask.part (PART1/PART2/PART3). */
-  private async trackSpeaking(userId: string, testResultId: string) {
-    const submissions = await this.db.userSpeakingSubmission.findMany({
+  private async trackSpeaking(userId: string, testResultId: string, db: Prisma.TransactionClient = this.db) {
+    const submissions = await db.userSpeakingSubmission.findMany({
       where: { idTestResult: testResultId, idUser: userId, aiGradingStatus: 'COMPLETED' },
       include: { speakingTask: { select: { part: true } } },
     });
@@ -285,7 +272,7 @@ export class QuestionTypePerformanceService {
     for (const [part, agg] of grouped.entries()) {
       const avgScore = agg.count > 0 ? agg.totalScore / agg.count : 0;
       const errRate = normalizeErrorRate(avgScore, 'SPEAKING');
-      await this.db.questionTypePerformance.upsert({
+      await db.questionTypePerformance.upsert({
         where: {
           idUser_skillType_questionType: { idUser: userId, skillType: 'SPEAKING', questionType: part },
         },

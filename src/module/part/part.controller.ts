@@ -1,5 +1,9 @@
+import { Role } from '@prisma/client';
+import { RolesGuard } from 'src/common/guards/roles.guard';
+import { Roles } from 'src/common/decorators/roles.decorator';
 import {
   Controller,
+  UseGuards,
   Get,
   Post,
   Body,
@@ -27,6 +31,8 @@ export class PartController {
     return this.partService.findAll(idPart);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN, Role.GIAOVIEN)
   @Get('get-one/:idPart')
   findOne(@Param('idPart') id: string) {
     return this.partService.findOne(id);

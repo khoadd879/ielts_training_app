@@ -1,9 +1,4 @@
-import {
-  BadRequestException,
-  Injectable,
-  Logger,
-  UnauthorizedException,
-} from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { UsersService } from '../module/users/users.service';
 import { comparePasswordHelper, hashPasswordHelper } from 'src/helpers/utils';
 import { JwtService } from '@nestjs/jwt';
@@ -110,76 +105,87 @@ export class AuthService {
     const user = await this.usersService.findByEmail(email);
     if (!user) throw new BadRequestException('User not found');
 
-    let otpRecord;
-
-    if (type === OTPType.OTP && user.isActive) {
-      throw new BadRequestException('Account is already activated');
-    }
-
-    if (type === OTPType.OTP && !user.isActive) {
-      await this.verificationService.deleteAllOtp(user.idUser);
-      otpRecord = await this.verificationService.generateOtp(user.idUser, type);
-    }
-
-    if (type === OTPType.RESET_LINK && user.isActive) {
-      // Gửi mail cho user
-      otpRecord = await this.verificationService.generateOtp(
+    if (type === OTPType.RESET_LINK) {
+      await this.sendPasswordResetOtp(user);
+    } else {
+      if (user.isActive) {
+        throw new BadRequestException('Account is already activated');
+      }
+      const otp = await this.verificationService.replaceOtp(
         user.idUser,
-        OTPType.RESET_LINK,
+        OTPType.OTP,
       );
+      await this.usersService.sendRegistrationOtpMail(user.email, otp);
     }
-    return {
-      message: 'OTP resent successfully',
-      data: { otp: otpRecord },
-      status: 200,
-    };
+
+    return { message: 'OTP resent successfully', status: 200 };
   }
 
   async forgotPassword(email: string) {
     const user = await this.usersService.findByEmail(email);
     if (!user) throw new BadRequestException('User not found');
-    await this.verificationService.deleteAllOtp(user.idUser);
-    const otp = await this.verificationService.generateOtp(
+    await this.sendPasswordResetOtp(user);
+    return { message: 'Reset password link sent to email', status: 200 };
+  }
+
+  private async sendPasswordResetOtp(user: User) {
+    if (!user.isActive)
+      throw new BadRequestException('Account is not activated');
+    const otp = await this.verificationService.replaceOtp(
       user.idUser,
       OTPType.RESET_LINK,
     );
-    // Gửi mail cho user
     await this.usersService.sendResetPasswordMail(user.email, otp);
-    return { message: 'Reset password link sent to email', status: 200 };
+  }
+
+  private async validateResetOtp(idUser: string, otp: string) {
+    if (typeof otp !== 'string' || !/^\d{6}$/.test(otp)) {
+      throw new BadRequestException('A six-digit OTP is required');
+    }
+
+    const otpRecord =
+      await this.verificationService.getLatestOtpResetPassword(idUser);
+    if (!otpRecord || otpRecord.expiration <= new Date()) {
+      throw new BadRequestException('OTP is invalid or expired');
+    }
+    if (!(await this.verificationService.compareOtp(otp, otpRecord.token))) {
+      throw new BadRequestException('OTP is invalid or expired');
+    }
+    return otpRecord;
   }
 
   async checkOTP(email: string, otp: string) {
     const user = await this.usersService.findByEmail(email);
-    if (!user) throw new BadRequestException('User not found');
-    const otpRecord = await this.verificationService.getLatestOtpResetPassword(
-      user.idUser,
-    );
-    if (!otpRecord) throw new BadRequestException('OTP not found');
-    if (otpRecord.expiration < new Date())
-      throw new BadRequestException('OTP expired');
-    const isMatch = await this.verificationService.compareOtp(
-      otp,
-      otpRecord.token,
-    );
-    if (!isMatch) throw new BadRequestException('OTP incorrect');
+    if (!user?.isActive) throw new BadRequestException('User not found');
+    await this.validateResetOtp(user.idUser, otp);
     return { message: 'OTP is valid', status: 200 };
   }
 
   async resetPassword(
     email: string,
+    otp: string,
     newPassword: string,
     confirmPassword: string,
   ) {
     const user = await this.usersService.findByEmail(email);
-    if (!user) throw new BadRequestException('User not found');
-    if (newPassword !== confirmPassword) {
+    if (!user?.isActive) throw new BadRequestException('User not found');
+    if (
+      typeof newPassword !== 'string' ||
+      !newPassword ||
+      newPassword !== confirmPassword
+    ) {
       throw new BadRequestException('Passwords do not match');
     }
-    // Chỉ update password
+
+    const otpRecord = await this.validateResetOtp(user.idUser, otp);
     const hashedPassword = await hashPasswordHelper(newPassword);
-    await this.usersService.updatePassword(user.idUser, hashedPassword);
-    // Xoá OTP sau khi dùng
-    await this.verificationService.deleteAllOtp(user.idUser);
+    const consumed = await this.verificationService.consumeResetOtp(
+      user.idUser,
+      otpRecord.idCode,
+      hashedPassword,
+    );
+    if (!consumed) throw new BadRequestException('OTP is invalid or expired');
+
     return { message: 'Password reset successfully', status: 200 };
   }
 

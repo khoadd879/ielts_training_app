@@ -1,3 +1,4 @@
+import { getStudyDay } from 'src/core/utils/study-day.util';
 import { Injectable, NotFoundException, BadRequestException, Inject, forwardRef, Scope } from '@nestjs/common';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import type { Cache } from 'cache-manager';
@@ -167,7 +168,7 @@ interface DayPlan {
   };
 }
 
-interface StudyPlan {
+export interface StudyPlan {
   isRealistic: boolean;
   warning?: string;
   adjustedTarget?: number;
@@ -221,37 +222,11 @@ export class StudyPlannerService {
    * Calculate realistic target and generate study plan
    * Based on research-based band improvement rates
    */
-  async calculatePlan(dto: CalculatePlanDto): Promise<StudyPlan> {
+  async calculatePlan(dto: CalculatePlanDto & { idUser: string }, savePreferences = true): Promise<StudyPlan> {
     console.log('[StudyPlannerService] calculatePlan called with:', JSON.stringify(dto));
     try {
     const { idUser, currentBand, targetBand: rawTargetBand, daysUntilExam, studyMinutesPerDay = 120 } = dto;
     let targetBand = rawTargetBand;
-
-    // Persist user preferences so subsequent /plan calls don't return empty.
-    // Compute targetExamDate from daysUntilExam (today + days). Save studyMinutesPerDay.
-    if (idUser) {
-      const updateData: { targetBandScore?: number; targetExamDate?: Date; } = {};
-      if (targetBand != null) updateData.targetBandScore = targetBand;
-      if (daysUntilExam != null) {
-        const exam = new Date();
-        exam.setDate(exam.getDate() + daysUntilExam);
-        exam.setHours(0, 0, 0, 0);
-        updateData.targetExamDate = exam;
-      }
-      if (Object.keys(updateData).length > 0) {
-        await this.db.user.update({ where: { idUser }, data: updateData }).catch(() => null);
-      }
-      if (studyMinutesPerDay != null) {
-        await this.db.userStudyPreference.upsert({
-          where: { idUser },
-          create: { idUser, dailyMinutesAvailable: studyMinutesPerDay },
-          update: { dailyMinutesAvailable: studyMinutesPerDay },
-        }).catch(() => null);
-      }
-      // Invalidate /plan cache so next fetch sees the saved preferences.
-      await this.cache.del(`study-plan:${idUser}:6`).catch(() => null);
-      await this.cache.del(`study-plan:${idUser}:3`).catch(() => null);
-    }
 
     // Validate required fields
     if (currentBand === null || currentBand === undefined) {
@@ -263,9 +238,6 @@ export class StudyPlannerService {
     }
     if (daysUntilExam === null || daysUntilExam === undefined) {
       throw new BadRequestException('Target exam date required. Please set your exam date in settings.');
-    }
-    if (studyMinutesPerDay === null || studyMinutesPerDay === undefined) {
-      targetBand = currentBand; // Also fallback for undefined
     }
 
     const bandGap = targetBand - currentBand;
@@ -283,6 +255,20 @@ export class StudyPlannerService {
     const minutes = studyMinutesPerDay ?? 120;
     const fourStrandBalance = await this.calculateFourStrandBalance(minutes, prof.stage, skillBands);
 
+    const allSkills = ['READING', 'LISTENING', 'WRITING', 'SPEAKING'] as const;
+    const assessedSkills = allSkills
+      .filter((s) => (skillBands[s]?.length ?? 0) > 0)
+      .map((s) => {
+        const scores = skillBands[s];
+        const avg = scores.reduce((a, b) => a + b, 0) / scores.length;
+        return { skill: s, band: Math.round(avg * 2) / 2 };
+      });
+    const missingSkills = allSkills.filter((s) => (skillBands[s]?.length ?? 0) === 0);
+    const missingSkillsWarning =
+      missingSkills.length > 0
+        ? `Còn ${missingSkills.length} kỹ năng chưa đánh giá (${missingSkills.join(', ')}). Làm thêm để tăng độ chính xác lộ trình lên 100%.`
+        : '';
+
     // Calculate time validation
     const timeValidation = this.validateTime(currentBand, targetBand, daysUntilExam, minutes);
 
@@ -294,8 +280,8 @@ export class StudyPlannerService {
     console.log('[StudyPlannerService] Prof result:', JSON.stringify(prof));
     const theme = this.getWeeklyTheme(prof.stage, Math.floor(Date.now() / (7 * 24 * 60 * 60 * 1000)));
     console.log('[StudyPlannerService] Theme:', JSON.stringify(theme));
-    const today = new Date();
-    const todayDayIndex = (today.getDay() + 6) % 7; // 0=Mon, 6=Sun
+    const today = getStudyDay();
+    const todayDayIndex = (today.getUTCDay() + 6) % 7; // 0=Mon, 6=Sun
     const todayDateStr = today.toISOString().split('T')[0];
     const todayCompletions = await this.db.userDailyTaskCompletion.findMany({
       where: {
@@ -342,11 +328,37 @@ export class StudyPlannerService {
         stage: stageProgress.nextMilestone.stage,
         requirements: stageProgress.nextMilestone.requirements
       } : undefined,
+      missingSkills,
+      missingSkillsWarning,
+      assessedSkills,
     };
 
     if (!isRealistic) {
       plan.warning = this.generateWarning(currentBand, targetBand, daysUntilExam, maxPossibleGain);
       plan.adjustedTarget = Math.min(targetBand, currentBand + maxPossibleGain);
+    }
+
+    if (savePreferences) {
+      const targetExamDate = new Date(today);
+      targetExamDate.setUTCDate(today.getUTCDate() + daysUntilExam);
+      await this.db.$transaction([
+        this.db.user.update({
+          where: { idUser },
+          data: { targetBandScore: targetBand, targetExamDate },
+        }),
+        this.db.userStudyPreference.upsert({
+          where: { idUser },
+          create: { idUser, dailyMinutesAvailable: minutes },
+          update: { dailyMinutesAvailable: minutes },
+        }),
+      ]);
+      await Promise.all([
+        this.cache.del(`study-plan:${idUser}:6`),
+        this.cache.del(`study-plan:${idUser}:3`),
+        this.cache.del(`weekly:${idUser}:0`),
+        this.cache.del(`weekly:${idUser}:1`),
+        this.cache.del(`statistics:overview:${idUser}`),
+      ]);
     }
 
     return plan;
@@ -468,6 +480,18 @@ export class StudyPlannerService {
     return weights;
   }
 
+  private isScoredTestResult(r: {
+    bandScore?: number | null;
+    test?: { testType?: string | null } | null;
+  }): boolean {
+    if (typeof r.bandScore !== 'number' || !Number.isFinite(r.bandScore)) {
+      return false;
+    }
+    if (r.bandScore > 0) return true;
+    const type = r.test?.testType;
+    return r.bandScore >= 0 && (type === 'READING' || type === 'LISTENING');
+  }
+
   private async getSkillBands(userId: string, historyMonths: number = 6): Promise<Record<string, number[]>> {
     const cutoffDate = new Date();
     cutoffDate.setMonth(cutoffDate.getMonth() - historyMonths);
@@ -489,7 +513,7 @@ export class StudyPlannerService {
     };
 
     for (const r of results) {
-      if (r.bandScore && r.bandScore > 0 && skillMap[r.test.testType]) {
+      if (this.isScoredTestResult(r) && skillMap[r.test.testType]) {
         skillMap[r.test.testType].push(r.bandScore);
       }
     }
@@ -499,6 +523,15 @@ export class StudyPlannerService {
 
   private validateTime(currentBand: number, targetBand: number, daysUntilExam: number, studyMinutesPerDay: number): TimeValidation {
     const bandGap = targetBand - currentBand;
+    if (bandGap <= 0) {
+      return {
+        severity: 'ok',
+        message: `Bạn đã đạt mục tiêu band ${targetBand}. Lộ trình sẽ tập trung duy trì phong độ và luyện đề nâng cao.`,
+        totalHoursNeeded: 0,
+        minimumDailyMinutes: 0,
+      };
+    }
+
     const totalHoursNeeded = bandGap * 150;
     const minimumDailyMinutes = (totalHoursNeeded * 60) / daysUntilExam;
     const ratio = (studyMinutesPerDay / minimumDailyMinutes) * 100;
@@ -834,23 +867,18 @@ private createFallbackTask(stage: Stage, minutes: number): DailyTask {
   const cached = await this.cache.get<DayPlan[]>(cacheKey);
   if (cached) return cached;
 
-  const dayNames = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'];
-  const today = new Date();
-  const startOfWeek = new Date(today);
-  startOfWeek.setDate(today.getDate() - today.getDay() + 1);
-
-  // Get week start and end for completion query
-  const weekStart = new Date(startOfWeek);
-  weekStart.setHours(0, 0, 0, 0);
-  const weekEnd = new Date(startOfWeek);
-  weekEnd.setDate(weekStart.getDate() + 6);
-  weekEnd.setHours(23, 59, 59, 999);
+  const dayNames = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
+  const today = getStudyDay();
+  const weekStart = new Date(today);
+  weekStart.setUTCDate(today.getUTCDate() - ((today.getUTCDay() + 6) % 7) + weekOffset * 7);
+  const weekEnd = new Date(weekStart);
+  weekEnd.setUTCDate(weekStart.getUTCDate() + 7);
 
   // Query all completions for the week in 1 query
   const allCompletions = await this.db.userDailyTaskCompletion.findMany({
     where: {
       idUser: userId,
-      date: { gte: weekStart, lte: weekEnd },
+      date: { gte: weekStart, lt: weekEnd },
       completed: true
     },
     select: { date: true, taskType: true }
@@ -868,9 +896,9 @@ private createFallbackTask(stage: Stage, minutes: number): DailyTask {
   const theme = this.getWeeklyTheme(stage, weekOffset);
 
   for (let dayIndex = 0; dayIndex < 7; dayIndex++) {
-    const date = new Date(startOfWeek);
-    date.setDate(startOfWeek.getDate() + dayIndex);
-    const isSunday = dayIndex === 0;
+    const date = new Date(weekStart);
+    date.setUTCDate(weekStart.getUTCDate() + dayIndex);
+    const isSunday = dayIndex === 6;
     const dateStr = date.toISOString().split('T')[0];
     const completedTypes = completionMap.get(dateStr) ?? new Set<string>();
 
@@ -888,7 +916,7 @@ private createFallbackTask(stage: Stage, minutes: number): DailyTask {
       dayName: dayNames[dayIndex],
       tasks,
       isRestDay: isSunday,
-      completedCount: completedTypes.size,
+      completedCount: tasks.filter((task) => task.completed).length,
       totalCount: tasks.length,
       strandBreakdown: {
         input: Math.round(dailyMinutes * strandConfig.input / 100),
@@ -903,8 +931,6 @@ private createFallbackTask(stage: Stage, minutes: number): DailyTask {
   await this.cache.set(cacheKey, weekPlans, 60);
 
   return weekPlans;
-
-  return weekPlans;
 }
 
   async completeTask(idUser: string, idStudyPlan: string, taskId: string, dto: CompleteTaskDto): Promise<{ success: boolean; completed: boolean; completedAt: Date | null }> {
@@ -914,8 +940,7 @@ private createFallbackTask(stage: Stage, minutes: number): DailyTask {
     // causing calculatePlan overlay `todayCompletedTypes.has(t.type)` to always
     // be false → checkbox tick never persisted across reload.
     const taskType = dto.taskType.toUpperCase();
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const today = getStudyDay();
     const completedAt = dto.completed ? (dto.completedAt ? new Date(dto.completedAt) : new Date()) : null;
 
     await this.db.userDailyTaskCompletion.upsert({
@@ -923,6 +948,8 @@ private createFallbackTask(stage: Stage, minutes: number): DailyTask {
       create: { idUser, idStudyPlan, taskType: taskType.toUpperCase(), date: today, completed: dto.completed, completedAt },
       update: { completed: dto.completed, completedAt },
     });
+
+    await this.cache.del(`proficiency:${idUser}`);
 
     // Check if user can transition to next stage
     if (dto.completed) {
@@ -1022,7 +1049,9 @@ private createFallbackTask(stage: Stage, minutes: number): DailyTask {
       const skillBands: Record<string, number[]> = { LISTENING: [], READING: [], WRITING: [], SPEAKING: [] };
       for (const result of recentResults) {
         const skill = result.test.testType;
-        if (result.bandScore > 0) skillBands[skill].push(result.bandScore);
+        if (this.isScoredTestResult(result) && skillBands[skill]) {
+          skillBands[skill].push(result.bandScore);
+        }
       }
 
       let currentBand: number | null = null;
@@ -1032,7 +1061,7 @@ private createFallbackTask(stage: Stage, minutes: number): DailyTask {
       }
 
       const daysUntilExam = user.targetExamDate
-        ? Math.max(1, Math.ceil((user.targetExamDate.getTime() - Date.now()) / (1000 * 60 * 60 * 24)))
+        ? Math.max(1, Math.ceil((user.targetExamDate.getTime() - getStudyDay().getTime()) / (1000 * 60 * 60 * 24)))
         : null;
       const preference = await this.db.userStudyPreference.findUnique({ where: { idUser } });
       const studyMinutesPerDay = preference?.dailyMinutesAvailable ?? null;
@@ -1067,6 +1096,20 @@ private createFallbackTask(stage: Stage, minutes: number): DailyTask {
       // If user has not set target band or exam date yet, return empty plan
       // so the FE shows the create-form. /calculate endpoint will only be hit
       // when the user submits the form.
+      const allSkills = ['READING', 'LISTENING', 'WRITING', 'SPEAKING'] as const;
+      const assessedSkills = allSkills
+        .filter((s) => skillBands[s].length > 0)
+        .map((s) => {
+          const scores = skillBands[s];
+          const avg = scores.reduce((a, b) => a + b, 0) / scores.length;
+          return { skill: s, band: Math.round(avg * 2) / 2 };
+        });
+      const missingSkills = allSkills.filter((s) => skillBands[s].length === 0);
+      const missingSkillsWarning =
+        missingSkills.length > 0
+          ? `Còn ${missingSkills.length} kỹ năng chưa đánh giá (${missingSkills.join(', ')}).`
+          : '';
+
       if (user.targetBandScore == null || daysUntilExam == null) {
         const emptyPlan = {
           isRealistic: false,
@@ -1097,9 +1140,9 @@ private createFallbackTask(stage: Stage, minutes: number): DailyTask {
           stageProgress: { currentStage: Stage.FOUNDATION, weeksInStage: 0, stageProgressPercent: 0, readinessScore: 0, nextMilestone: null },
           stageTheme: '',
           stageThemeDescription: '',
-          missingSkills: [],
-          missingSkillsWarning: '',
-          assessedSkills: [],
+          missingSkills,
+          missingSkillsWarning,
+          assessedSkills,
         };
         await this.cache.set(cacheKey, emptyPlan, 60);
         return emptyPlan;
@@ -1113,7 +1156,7 @@ private createFallbackTask(stage: Stage, minutes: number): DailyTask {
         daysUntilExam,
         studyMinutesPerDay,
         historyMonths,
-      });
+      }, false);
 
       await this.cache.set(cacheKey, plan, 60);
       return plan;
@@ -1132,8 +1175,12 @@ private createFallbackTask(stage: Stage, minutes: number): DailyTask {
    * Returns: { date, tasks: { READING: { completed, completedAt }, ... } }
    */
   async getDailyCompletion(idUser: string, dateStr?: string) {
-    const date = dateStr ? new Date(dateStr) : new Date();
-    date.setHours(0, 0, 0, 0);
+    const date = dateStr ? new Date(`${dateStr}T00:00:00Z`) : getStudyDay();
+    if (dateStr && (
+      Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== dateStr
+    )) {
+      throw new BadRequestException('Expected a valid date in YYYY-MM-DD format');
+    }
     const rows = await this.db.userDailyTaskCompletion.findMany({
       where: { idUser, date, completed: true },
       select: { taskType: true, completedAt: true },
@@ -1167,7 +1214,9 @@ private createFallbackTask(stage: Stage, minutes: number): DailyTask {
 
     const skillBands: Record<string, number[]> = { LISTENING: [], READING: [], WRITING: [], SPEAKING: [] };
     for (const r of results) {
-      if (r.bandScore > 0) skillBands[r.test.testType].push(r.bandScore);
+      if (this.isScoredTestResult(r) && skillBands[r.test.testType]) {
+        skillBands[r.test.testType].push(r.bandScore);
+      }
     }
 
     const allBands = Object.values(skillBands).flat();
@@ -1218,9 +1267,8 @@ private createFallbackTask(stage: Stage, minutes: number): DailyTask {
   }
 
   private async calculateCompletionRate(userId: string, weeks: number = 2): Promise<number> {
-    const startDate = new Date();
-    startDate.setDate(startDate.getDate() - (weeks * 7));
-    startDate.setHours(0, 0, 0, 0);
+    const startDate = getStudyDay();
+    startDate.setUTCDate(startDate.getUTCDate() - weeks * 7);
 
     const completions = await this.db.userDailyTaskCompletion.count({
       where: {
@@ -1461,7 +1509,7 @@ private createFallbackTask(stage: Stage, minutes: number): DailyTask {
 
     for (const r of results) {
       const skill = r.test.testType;
-      if (r.bandScore > 0) {
+      if (this.isScoredTestResult(r) && skillBands[skill]) {
         skillBands[skill].sum += r.bandScore;
         skillBands[skill].count += 1;
       }

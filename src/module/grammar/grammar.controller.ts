@@ -8,6 +8,10 @@ import {
   Delete,
   Query,
   Req,
+  DefaultValuePipe,
+  NotFoundException,
+  ParseIntPipe,
+  UseGuards,
 } from '@nestjs/common';
 import { GrammarService } from './grammar.service';
 import { CreateGrammarDto } from './dto/create-grammar.dto';
@@ -17,19 +21,28 @@ import {
   SubmitGrammarAnswerDto,
 } from './dto/practice-grammar.dto';
 import { ApiBearerAuth } from '@nestjs/swagger';
-import { Public } from 'src/decorator/customize';
+import { JwtAuthGuard } from 'src/auth/passport/jwt-auth.guard';
+
+type GrammarRequest = { user: { userId: string } };
 
 @ApiBearerAuth()
+@UseGuards(JwtAuthGuard)
 @Controller('grammar')
 export class GrammarController {
   constructor(private readonly grammarService: GrammarService) {}
+
+  private getOwnId(idUser: string | undefined, req: GrammarRequest) {
+    if (idUser && idUser !== req.user.userId) throw new NotFoundException();
+    return req.user.userId;
+  }
 
   @Post('create-grammar-alone/:idUser')
   createGrammarAlone(
     @Body() createGrammarDto: CreateGrammarDto,
     @Param('idUser') idUser: string,
+    @Req() req: GrammarRequest,
   ) {
-    return this.grammarService.create(createGrammarDto, idUser);
+    return this.grammarService.create(createGrammarDto, this.getOwnId(idUser, req));
   }
 
   @Patch('update-grammar/:idGrammar/:idUser')
@@ -37,11 +50,12 @@ export class GrammarController {
     @Param('idGrammar') idGrammar: string,
     @Param('idUser') idUser: string,
     @Body() updateGrammarDto: UpdateGrammarDto,
+    @Req() req: GrammarRequest,
   ) {
     return this.grammarService.updateGrammar(
       idGrammar,
       updateGrammarDto,
-      idUser,
+      this.getOwnId(idUser, req),
     );
   }
 
@@ -49,8 +63,9 @@ export class GrammarController {
   remove(
     @Param('idGrammar') idGrammar: string,
     @Param('idUser') idUser: string,
+    @Req() req: GrammarRequest,
   ) {
-    return this.grammarService.remove(idGrammar, idUser);
+    return this.grammarService.remove(idGrammar, this.getOwnId(idUser, req));
   }
 
   @Get('all-grammar')
@@ -67,21 +82,23 @@ export class GrammarController {
   findOne(
     @Param('idGrammarCategory') idGrammarCategory: string,
     @Param('idUser') idUser: string,
+    @Req() req: GrammarRequest,
   ) {
-    return this.grammarService.findAllInUserCategory(idGrammarCategory, idUser);
+    return this.grammarService.findAllInUserCategory(idGrammarCategory, this.getOwnId(idUser, req));
   }
 
   @Get('learning-summary/:idUser')
-  learningSummary(@Param('idUser') idUser: string) {
-    return this.grammarService.getLearningSummary(idUser);
+  learningSummary(@Param('idUser') idUser: string, @Req() req: GrammarRequest) {
+    return this.grammarService.getLearningSummary(this.getOwnId(idUser, req));
   }
 
   @Get('learning-topics/:idUser/:idGrammarCategory')
   learningTopics(
     @Param('idUser') idUser: string,
     @Param('idGrammarCategory') idGrammarCategory: string,
+    @Req() req: GrammarRequest,
   ) {
-    return this.grammarService.getLearningTopics(idUser, idGrammarCategory);
+    return this.grammarService.getLearningTopics(this.getOwnId(idUser, req), idGrammarCategory);
   }
 
   @Post('add-grammar-to-category/:idGrammarCategory/:idGrammar/:idUser')
@@ -89,11 +106,12 @@ export class GrammarController {
     @Param('idGrammarCategory') idGrammarCategory: string,
     @Param('idGrammar') idGrammar: string,
     @Param('idUser') idUser: string,
+    @Req() req: GrammarRequest,
   ) {
     return this.grammarService.addGrammarToCategory(
       idGrammarCategory,
       idGrammar,
-      idUser,
+      this.getOwnId(idUser, req),
     );
   }
 
@@ -102,30 +120,34 @@ export class GrammarController {
     @Param('idGrammarCategory') idGrammarCategory: string,
     @Param('idGrammar') idGrammar: string,
     @Param('idUser') idUser: string,
+    @Req() req: GrammarRequest,
   ) {
     return this.grammarService.removeGrammarFromCategory(
       idGrammarCategory,
       idGrammar,
-      idUser,
+      this.getOwnId(idUser, req),
     );
   }
 
   @Get('practice/random')
   async getPracticeRandom(
     @Query('idUser') idUser: string,
-    @Query('count') count: number = 10,
+    @Query('count', new DefaultValuePipe(10), ParseIntPipe) count: number,
+    @Query('category') category: string | undefined,
+    @Req() req: GrammarRequest,
   ) {
     const exercises = await this.grammarService.getRandomExercises(
-      idUser,
+      this.getOwnId(idUser, req),
       count,
+      category,
     );
     return { data: exercises };
   }
 
   @Post('practice/submit')
-  async submitPractice(@Body() body: SubmitGrammarPracticeDto) {
+  async submitPractice(@Body() body: SubmitGrammarPracticeDto, @Req() req: GrammarRequest) {
     const result = await this.grammarService.submitPractice(
-      body.idUser,
+      this.getOwnId(body.idUser, req),
       body.answers,
     );
     return result;
@@ -135,29 +157,28 @@ export class GrammarController {
   async submitSingleAnswer(
     @Param('idGrammar') idGrammar: string,
     @Body() body: SubmitGrammarAnswerDto,
-    @Req() req: { user?: { userId?: string } },
+    @Req() req: GrammarRequest,
   ) {
-    const idUser = req.user?.userId;
-    if (!idUser) throw new Error('Unauthorized: userId missing from request');
+    const idUser = req.user.userId;
     const result = await this.grammarService.submitSingleAnswer(
       idUser,
       body.idExercise,
       body.userAnswer,
+      idGrammar,
     );
     return { data: result };
   }
 
-  @Public()
   @Get('dashboard')
-  async getDashboard(@Query('idUser') idUser: string) {
-    const result = await this.grammarService.getDashboard(idUser);
+  async getDashboard(@Query('idUser') idUser: string, @Req() req: GrammarRequest) {
+    const result = await this.grammarService.getDashboard(this.getOwnId(idUser, req));
     return result.data;
   }
 
   @Get(':idGrammar/practice')
   async getPracticeByTopic(
     @Param('idGrammar') idGrammar: string,
-    @Query('count') count: number = 10,
+    @Query('count', new DefaultValuePipe(10), ParseIntPipe) count: number,
   ) {
     return this.grammarService.getPracticeByTopic(idGrammar, count);
   }
@@ -166,8 +187,9 @@ export class GrammarController {
   async getDueReviews(
     @Param('idGrammar') idGrammar: string,
     @Query('idUser') idUser: string,
+    @Req() req: GrammarRequest,
   ) {
-    return this.grammarService.getDueReviews(idUser, idGrammar);
+    return this.grammarService.getDueReviews(this.getOwnId(idUser, req), idGrammar);
   }
 
   @Post('violation')
@@ -180,7 +202,8 @@ export class GrammarController {
       userSentence: string;
       correctedSentence: string;
     },
+    @Req() req: GrammarRequest,
   ) {
-    return this.grammarService.saveViolation(body);
+    return this.grammarService.saveViolation({ ...body, idUser: this.getOwnId(body.idUser, req) });
   }
 }

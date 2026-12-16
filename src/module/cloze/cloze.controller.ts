@@ -26,14 +26,18 @@ export class ClozeController {
 
   @Post('attempts/:idClozeAttempt/submit')
   async submit(
+    @Req() req: { user: { userId: string } },
     @Param('idClozeAttempt') idClozeAttempt: string,
     @Body() dto: SubmitAttemptDto,
   ) {
-    return this.clozeService.submitAttempt(idClozeAttempt, dto);
+    return this.clozeService.submitAttempt(idClozeAttempt, req.user.userId, dto);
   }
 
   @Get('attempts/:idClozeAttempt')
-  async getAttempt(@Param('idClozeAttempt') idClozeAttempt: string) {
-    return this.clozeService.getAttempt(idClozeAttempt);
+  async getAttempt(
+    @Req() req: { user: { userId: string } },
+    @Param('idClozeAttempt') idClozeAttempt: string,
+  ) {
+    return this.clozeService.getAttempt(idClozeAttempt, req.user.userId);
   }
 }

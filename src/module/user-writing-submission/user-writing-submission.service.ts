@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { Interval } from '@nestjs/schedule';
 import {
   BadRequestException,
   Injectable,
@@ -18,6 +20,59 @@ export class UserWritingSubmissionService {
     private readonly databaseService: DatabaseService,
     private readonly rabbitMQService: RabbitMQService,
   ) {}
+
+  @Interval(15_000)
+  async dispatchPendingWritingGrading(): Promise<void> {
+    await this.dispatchWritingGrading();
+  }
+
+  async dispatchWritingGrading(idTestResult?: string, submissionId?: string): Promise<void> {
+    try {
+      for (let dispatched = 0; dispatched < 20; dispatched++) {
+        if (!(await this.dispatchNextWritingGrading(idTestResult, submissionId))) return;
+      }
+    } catch (error) {
+      this.logger.warn('Writing grading dispatch will retry', error);
+    }
+  }
+
+  private async dispatchNextWritingGrading(idTestResult?: string, submissionId?: string): Promise<boolean> {
+    return this.databaseService.$transaction(async (tx) => {
+      const attemptFilter = idTestResult
+        ? Prisma.sql`AND "idTestResult" = ${idTestResult}`
+        : Prisma.empty;
+      const submissionFilter = submissionId
+        ? Prisma.sql`AND "idWritingSubmission" = ${submissionId}`
+        : Prisma.empty;
+      const pending = await tx.$queryRaw<{ idWritingSubmission: string }[]>`
+        SELECT "idWritingSubmission"
+        FROM "UserWritingSubmission"
+        WHERE "gradingDispatchPending" = true ${attemptFilter} ${submissionFilter}
+        ORDER BY "submittedAt", "idWritingSubmission"
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED
+      `;
+      if (!pending.length) return false;
+      const submission = await tx.userWritingSubmission.findUniqueOrThrow({
+        where: { idWritingSubmission: pending[0].idWritingSubmission },
+        include: { writingTask: true },
+      });
+      await this.rabbitMQService.publishGradingWriteConfirmed({
+        submissionId: submission.idWritingSubmission,
+        userId: submission.idUser,
+        type: submission.writingTask.taskType,
+        submissionText: submission.submissionText,
+        prompt: submission.writingTask.instructions || submission.writingTask.title,
+        imageUrl: submission.writingTask.image,
+        gradingRevision: submission.gradingRevision,
+      });
+      await tx.userWritingSubmission.update({
+        where: { idWritingSubmission: submission.idWritingSubmission },
+        data: { gradingDispatchPending: false },
+      });
+      return true;
+    });
+  }
 
   //Tạo submission + publish to queue để AI chấm điểm bất đồng bộ
   async createUserWritingSubmission(
@@ -41,7 +96,12 @@ export class UserWritingSubmissionService {
 
     if (!user) throw new NotFoundException('User not found');
     if (!writingTask) throw new NotFoundException('Writing task not found');
-    if (!testResult) throw new NotFoundException('Test result not found');
+    if (!testResult || testResult.idUser !== idUser || testResult.idTest !== writingTask.idTest) {
+      throw new NotFoundException('Writing attempt not found');
+    }
+    if (testResult.status !== 'IN_PROGRESS') {
+      throw new BadRequestException('This test is not in progress.');
+    }
 
     // NOTE: Quota/credit check removed — submissions are free for educational use.
 
@@ -59,37 +119,41 @@ export class UserWritingSubmissionService {
       }
     }
 
-    // ✅ UPSERT submission by (idTestResult, idWritingTask) — autosave can fire
-    // multiple times for the same task; finishTestWriting also calls this. Without
-    // UPSERT we'd accumulate 1+ rows per task. We don't add a @@unique constraint
-    // (user wants no DB migrations) so we do findFirst + conditional create/update.
-    // Race: 2 concurrent calls can both find null and create — acceptable since FE
-    // debounces autosave 2s and there's only 1 call site in this app.
-    const existing = await this.databaseService.userWritingSubmission.findFirst({
-      where: { idTestResult, idWritingTask },
-      select: { idWritingSubmission: true },
-    });
+    const submission = await this.databaseService.$transaction(async (tx) => {
+      const attempts = await tx.$queryRaw<{ idTestResult: string }[]>`
+        SELECT "idTestResult" FROM "UserTestResult"
+        WHERE "idTestResult" = ${idTestResult} AND "status" = 'IN_PROGRESS'
+        FOR UPDATE
+      `;
+      if (!attempts.length) {
+        throw new BadRequestException('This test is not in progress.');
+      }
+      const existing = await tx.userWritingSubmission.findFirst({
+        where: { idTestResult, idWritingTask },
+        select: { idWritingSubmission: true },
+      });
 
-    const submission = existing
-      ? await this.databaseService.userWritingSubmission.update({
-          where: { idWritingSubmission: existing.idWritingSubmission },
-          data: {
-            submissionText,
-            aiGradingStatus: 'PENDING',
-            aiOverallScore: null,
-            aiDetailedFeedback: Prisma.DbNull,
-            gradedAt: null,
-          },
-        })
-      : await this.databaseService.userWritingSubmission.create({
-          data: {
-            idUser,
-            idWritingTask,
-            idTestResult: idTestResult,
-            submissionText,
-            aiGradingStatus: 'PENDING',
-          },
-        });
+      return existing
+        ? await tx.userWritingSubmission.update({
+            where: { idWritingSubmission: existing.idWritingSubmission },
+            data: {
+              submissionText,
+              aiGradingStatus: 'PENDING',
+              aiOverallScore: null,
+              aiDetailedFeedback: Prisma.DbNull,
+              gradedAt: null,
+            },
+          })
+        : await tx.userWritingSubmission.create({
+            data: {
+              idUser,
+              idWritingTask,
+              idTestResult: idTestResult,
+              submissionText,
+              aiGradingStatus: 'PENDING',
+            },
+          });
+    });
 
     // NOTE: Credit deduction removed — submissions are free for educational use.
 
@@ -99,7 +163,7 @@ export class UserWritingSubmissionService {
       userId: submission.idUser,
       type: writingTask.taskType,
       submissionText,
-      prompt: writingTask.title,
+      prompt: writingTask.instructions || writingTask.title,
       imageUrl: writingTask.image,
     });
 
@@ -147,10 +211,10 @@ export class UserWritingSubmissionService {
     };
   }
 
-  async findOne(idWritingSubmission: string) {
+  async findOne(idWritingSubmission: string, idUser: string) {
     const submission =
       await this.databaseService.userWritingSubmission.findUnique({
-        where: { idWritingSubmission },
+        where: { idWritingSubmission, idUser },
         include: {
           writingTask: true,
           user: { select: { idUser: true, nameUser: true, avatar: true } },
@@ -176,10 +240,11 @@ export class UserWritingSubmissionService {
   async update(
     idWritingSubmission: string,
     updateDto: UpdateUserWritingSubmissionDto,
+    idUser: string,
   ) {
     const submission =
       await this.databaseService.userWritingSubmission.findUnique({
-        where: { idWritingSubmission },
+        where: { idWritingSubmission, idUser },
         include: {
           writingTask: true,
         },
@@ -188,24 +253,19 @@ export class UserWritingSubmissionService {
     if (!submission) throw new BadRequestException('Submission not found');
 
     if (updateDto.regrade) {
-      // ✅ Regrade: publish to grading queue for async AI processing
-      await this.rabbitMQService.publishGradingWrite({
-        submissionId: submission.idWritingSubmission,
-        userId: submission.idUser,
-        type: submission.writingTask.taskType,
-        submissionText: submission.submissionText,
-        prompt: submission.writingTask.title,
-        imageUrl: submission.writingTask.image,
+      const updatedSubmission = await this.databaseService.userWritingSubmission.update({
+        where: { idWritingSubmission, idUser },
+        data: {
+          gradingRevision: randomUUID(),
+          gradingDispatchPending: true,
+          aiGradingStatus: 'PENDING',
+          aiOverallScore: null,
+          aiDetailedFeedback: Prisma.DbNull,
+          gradedAt: null,
+        },
       });
 
-      // Update status to PENDING
-      const updatedSubmission =
-        await this.databaseService.userWritingSubmission.update({
-          where: { idWritingSubmission },
-          data: {
-            aiGradingStatus: 'PENDING',
-          },
-        });
+      await this.dispatchWritingGrading(submission.idTestResult ?? undefined, idWritingSubmission);
 
       return {
         message: 'Regrade queued successfully',
@@ -216,7 +276,7 @@ export class UserWritingSubmissionService {
 
     const updatedSubmission =
       await this.databaseService.userWritingSubmission.update({
-        where: { idWritingSubmission },
+        where: { idWritingSubmission, idUser },
         data: { ...updateDto },
       });
 
@@ -228,16 +288,16 @@ export class UserWritingSubmissionService {
   }
 
   // Xóa submission
-  async remove(idWritingSubmission: string) {
+  async remove(idWritingSubmission: string, idUser: string) {
     const existing =
       await this.databaseService.userWritingSubmission.findUnique({
-        where: { idWritingSubmission },
+        where: { idWritingSubmission, idUser },
       });
     if (!existing)
       throw new BadRequestException('User writing submission not found');
 
     await this.databaseService.userWritingSubmission.delete({
-      where: { idWritingSubmission },
+      where: { idWritingSubmission, idUser },
     });
 
     return {

@@ -8,6 +8,7 @@ export const EXCHANGES = {
 export const QUEUES = {
   GRADING_WRITE: 'grading.write',
   GRADING_SPEAK: 'grading.speak',
+  GRADING_TRACK_PERF: 'grading.track_perf',
   CHATBOT_ASK: 'chatbot.ask',
   CHATBOT_EMBED: 'chatbot.embed',
   CHATBOT_REPLY: 'chatbot.reply',
@@ -18,6 +19,7 @@ export const QUEUES = {
 export const ROUTING_KEYS = {
   WRITE: 'grading.write',
   SPEAK: 'grading.speak',
+  TRACK_PERF: 'grading.track_perf',
   ASK: 'chatbot.ask',
   EMBED: 'chatbot.embed',
   REPLY: 'chatbot.reply',
@@ -26,9 +28,10 @@ export const ROUTING_KEYS = {
 
 // Message types
 export interface GradingWriteMessage {
+  gradingRevision?: string;
   submissionId: string;
   userId: string;
-  type: 'Task1' | 'Task2';
+  type: 'TASK1' | 'TASK2' | 'Task1' | 'Task2';
   submissionText: string;
   prompt: string;
   imageUrl?: string;
@@ -37,6 +40,7 @@ export interface GradingWriteMessage {
 }
 
 export interface GradingSpeakMessage {
+  gradingRevision?: string;
   submissionId: string;
   userId: string;
   audioUrl: string;

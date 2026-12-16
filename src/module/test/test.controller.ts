@@ -1,5 +1,9 @@
+import { Role } from '@prisma/client';
+import { RolesGuard } from 'src/common/guards/roles.guard';
+import { Roles } from 'src/common/decorators/roles.decorator';
 import {
   Controller,
+  UseGuards,
   Get,
   Post,
   Body,
@@ -128,6 +132,8 @@ export class TestController {
     return this.testService.getTest(idTest);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN, Role.GIAOVIEN)
   @Get('get-answers-in-test/:idTest')
   getAnswerInTest(@Param('idTest') idTest: string) {
     return this.testService.getAnswerInTest(idTest);

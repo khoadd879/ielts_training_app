@@ -26,9 +26,12 @@ export class StatisticsService {
     SELECT t."testType" AS "testType", AVG(r."bandScore")::float AS "avg"
       FROM "UserTestResult" r
       JOIN "Test" t ON t."idTest" = r."idTest"
-     WHERE r."idUser" = ${idUser}::uuid
+     WHERE r."idUser" = ${idUser}
        AND r."status" = 'FINISHED'::"TestStatus"
-       AND r."bandScore" > 0
+       AND (
+         r."bandScore" > 0
+         OR t."testType" IN ('READING'::"TestType", 'LISTENING'::"TestType")
+       )
      GROUP BY t."testType"
   `;
 
@@ -71,7 +74,7 @@ export class StatisticsService {
            COUNT(r."idTestResult") AS "count"
       FROM "UserTestResult" r
       JOIN "Test" t ON t."idTest" = r."idTest"
-     WHERE r."idUser" = ${idUser}::uuid
+     WHERE r."idUser" = ${idUser}
        AND r."status" = 'FINISHED'::"TestStatus"
        AND r."bandScore" > 0
      GROUP BY day, t."testType"
@@ -120,6 +123,12 @@ export class StatisticsService {
         targetBandScore: true,
       },
     });
+
+    await Promise.all([
+      this.cache.del(`statistics:overview:${idUser}`),
+      this.cache.del(`study-plan:${idUser}:6`),
+      this.cache.del(`study-plan:${idUser}:3`),
+    ]);
 
     let daysRemaining = 0;
 
@@ -178,9 +187,12 @@ export class StatisticsService {
     SELECT t."testType" AS "testType", AVG(r."bandScore")::float AS "avg"
       FROM "UserTestResult" r
       JOIN "Test" t ON t."idTest" = r."idTest"
-     WHERE r."idUser" = ${idUser}::uuid
+     WHERE r."idUser" = ${idUser}
        AND r."status" = 'FINISHED'::"TestStatus"
-       AND r."bandScore" > 0
+       AND (
+         r."bandScore" > 0
+         OR t."testType" IN ('READING'::"TestType", 'LISTENING'::"TestType")
+       )
      GROUP BY t."testType"
   `;
 
@@ -199,7 +211,8 @@ export class StatisticsService {
 
     for (const row of rows) {
       if (row.testType in skills) {
-        skills[row.testType].currentBand = row.avg ? roundToIeltsScore(row.avg) : null;
+        skills[row.testType].currentBand =
+          row.avg != null ? roundToIeltsScore(row.avg) : null;
       }
     }
 

@@ -45,8 +45,8 @@ export class CreateVocabSeedDto {
   @IsOptional()
   frequencyRank?: number;
 
-  @ApiProperty({ example: false, default: false })
+  @ApiProperty({ example: true, default: true })
   @IsBoolean()
   @IsOptional()
-  isVerified?: boolean = false;
+  isVerified?: boolean = true;
 }

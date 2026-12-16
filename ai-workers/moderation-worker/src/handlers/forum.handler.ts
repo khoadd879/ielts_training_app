@@ -26,10 +26,16 @@ export async function handleModerationForum(payload: ModerationForumMessage): Pr
   }
 
   const score = clamp(Math.round(parsed.score ?? 50), 0, 100);
-  const status = score >= 70 ? 'APPROVED' : score >= 40 ? 'NEEDS_REVIEW' : 'REJECTED';
+  const status = score >= 70 ? 'AUTO_APPROVED' : score >= 40 ? 'NEEDS_REVIEW' : 'AUTO_REJECTED';
 
-  await prisma.forumPost.update({
-    where: { idForumPost: payload.postId },
+  await prisma.forumPost.updateMany({
+    where: {
+      idForumPost: payload.postId,
+      idUser: payload.userId,
+      content: payload.content,
+      moderationStatus: 'PENDING',
+      updated_at: { lte: new Date(payload.enqueuedAt) },
+    },
     data: {
       moderationStatus: status,
       moderationScore: score,

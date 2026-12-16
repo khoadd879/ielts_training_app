@@ -414,16 +414,28 @@ export class TeacherReviewService {
       );
     }
 
+    const hasFeedback = Object.values(dto.feedback).some(
+      (value) => typeof value === 'string' && value.trim().length > 0,
+    );
+    if (!hasFeedback) {
+      throw new BadRequestException('Enter at least one feedback comment');
+    }
+
     // Get commission from SystemConfig
     const commissionConfig = await this.systemConfigService.getCommission();
     const commission =
       commissionConfig[ticket.type.toLowerCase() as 'writing' | 'speaking'] ||
       0;
 
-    // Update ticket with teacher score and commission
-    const updatedTicket = await this.databaseService.teacherReviewTicket.update(
-      {
-        where: { idTicket },
+    const [updatedTicket] =
+      await this.databaseService.teacherReviewTicket.updateManyAndReturn({
+        where: {
+          idTicket,
+          idTeacher,
+          status: {
+            in: [TeacherReviewStatus.CLAIMED, TeacherReviewStatus.IN_PROGRESS],
+          },
+        },
         data: {
           status: TeacherReviewStatus.COMPLETED,
           teacherBandScore: dto.bandScore,
@@ -431,8 +443,12 @@ export class TeacherReviewService {
           submittedAt: new Date(),
           commissionAmount: commission,
         },
-      },
-    );
+      });
+    if (!updatedTicket) {
+      throw new BadRequestException(
+        'Ticket is no longer available for scoring',
+      );
+    }
 
     return {
       message: 'Score submitted successfully',

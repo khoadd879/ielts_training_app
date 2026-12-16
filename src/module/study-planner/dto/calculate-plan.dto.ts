@@ -2,9 +2,10 @@ import { IsNumber, IsOptional, IsString, Min, Max } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export class CalculatePlanDto {
-  @ApiProperty({ description: 'User ID' })
+  @ApiPropertyOptional({ description: 'Legacy caller field. The authenticated learner is used.' })
+  @IsOptional()
   @IsString()
-  idUser: string;
+  idUser?: string;
 
   @ApiPropertyOptional({
     description: 'Current band score (average of 4 skills)',

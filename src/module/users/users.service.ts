@@ -140,6 +140,10 @@ export class UsersService {
           idUser: true,
           nameUser: true,
           email: true,
+          phoneNumber: true,
+          gender: true,
+          level: true,
+          accountType: true,
           role: true,
           avatar: true,
           isActive: true,
@@ -187,6 +191,7 @@ export class UsersService {
       role,
       gender,
       level,
+      isActive,
     } = updateUserDto;
     let avatar = updateUserDto.avatar;
 
@@ -196,23 +201,22 @@ export class UsersService {
       avatar = uploadResult.secure_url;
     }
 
-    if (!level) throw new BadRequestException('Level not found');
-
-    const xpUpdate = updateXpToNext(level);
+    const xpUpdate = level ? updateXpToNext(level) : undefined;
 
     const user = await this.databaseService.user.update({
       where: { idUser: id },
       data: {
-        nameUser,
-        email,
-        phoneNumber,
-        accountType,
-        address,
-        role,
-        avatar,
-        gender,
-        level,
-        xpToNext: xpUpdate,
+        ...(nameUser !== undefined && { nameUser }),
+        ...(email !== undefined && { email }),
+        ...(phoneNumber !== undefined && { phoneNumber }),
+        ...(accountType !== undefined && { accountType }),
+        ...(address !== undefined && { address }),
+        ...(role !== undefined && { role }),
+        ...(avatar !== undefined && { avatar }),
+        ...(gender !== undefined && { gender }),
+        ...(level != null && { level }),
+        ...(xpUpdate !== undefined && { xpToNext: xpUpdate }),
+        ...(isActive !== undefined && { isActive }),
       },
     });
     return {
@@ -228,6 +232,7 @@ export class UsersService {
         avatar: user.avatar,
         gender: user.gender,
         level: user.level,
+        isActive: user.isActive,
       },
       status: 200,
     };
@@ -296,8 +301,19 @@ export class UsersService {
       OTPType.OTP,
     );
 
-    this.mailerService.sendMail({
-      to: `${user.email}`,
+    await this.sendRegistrationOtpMail(user.email, otp);
+
+    return {
+      message: 'User registered successfully. Please check email for OTP.',
+      data: {
+        idUser: user.idUser,
+      },
+      status: 200,
+    };
+  }
+  async sendRegistrationOtpMail(email: string, otp: string) {
+    await this.mailerService.sendMail({
+      to: email,
       subject: 'Mã Đăng Nhập',
       html: `
         <div style="background:#f5f5f5;padding:24px 0;">
@@ -316,14 +332,6 @@ export class UsersService {
         </div>
       `,
     });
-
-    return {
-      message: 'User registered successfully. Please check email for OTP.',
-      data: {
-        idUser: user.idUser,
-      },
-      status: 200,
-    };
   }
 
   async activateUser(idUser: string) {

@@ -56,7 +56,7 @@ import { PaymentModule } from './module/payment/payment.module';
 import { SubscriptionModule } from './module/subscription/subscription.module';
 import { NotificationsModule } from './module/notifications/notifications.module';
 
-import * as redisStore from 'cache-manager-redis-store';
+import { createRedisKeyvStore } from './core/cache/redis-keyv.store';
 import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
 import { ScheduleModule } from '@nestjs/schedule';
 
@@ -108,9 +108,8 @@ import { ScheduleModule } from '@nestjs/schedule';
     CacheModule.registerAsync({
       isGlobal: true,
       useFactory: () => ({
-        store: redisStore as any,
-        url: process.env.REDIS_URL,
-        ttl: 86400, // 1 day
+        stores: [createRedisKeyvStore()],
+        ttl: 86_400_000, // 24 hours in ms
       }),
     }),
     WritingTaskModule,

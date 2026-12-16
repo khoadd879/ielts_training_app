@@ -12,9 +12,9 @@ import {
   UseInterceptors,
   UploadedFiles,
   ForbiddenException,
+  NotFoundException,
 } from '@nestjs/common';
 import {
-  FilesInterceptor,
   FileFieldsInterceptor,
 } from '@nestjs/platform-express';
 import { UserTestResultService } from './user-test-result.service';
@@ -27,7 +27,6 @@ import {
   ApiConsumes,
 } from '@nestjs/swagger';
 import { JwtAuthGuard } from 'src/auth/passport/jwt-auth.guard';
-import { Public } from 'src/decorator/customize';
 import { FinishTestWritingDto } from './dto/finish-test-writing.dto';
 import { FinishTestSpeakingDto } from './dto/finish-test-speaking.dto';
 import { SubmitTestDto } from './dto/submit-test.dto';
@@ -36,7 +35,10 @@ import { RolesGuard } from 'src/common/guards/roles.guard';
 import { Roles } from 'src/common/decorators/roles.decorator';
 import { Role } from '@prisma/client';
 
+type AttemptRequest = { user: { userId: string } };
+
 @ApiBearerAuth()
+@UseGuards(JwtAuthGuard)
 @Controller('user-test-result')
 export class UserTestResultController {
   constructor(private readonly userTestResultService: UserTestResultService) {}
@@ -52,7 +54,8 @@ export class UserTestResultController {
     example: 'uuid-user-1',
   })
   @ApiResponse({ status: 200, description: 'Lấy danh sách thành công' })
-  findAllTestResultByIdUser(@Param('idUser') idUser: string) {
+  findAllTestResultByIdUser(@Param('idUser') idUser: string, @Req() req: AttemptRequest) {
+    if (req.user.userId !== idUser) throw new NotFoundException();
     return this.userTestResultService.findAllTestResultByIdUser(idUser);
   }
 
@@ -93,7 +96,8 @@ export class UserTestResultController {
     example: 'uuid-user-1',
   })
   @ApiResponse({ status: 200, description: 'Lấy trạng thái skill thành công' })
-  getSkillStatus(@Param('idUser') idUser: string) {
+  getSkillStatus(@Param('idUser') idUser: string, @Req() req: AttemptRequest) {
+    if (req.user.userId !== idUser) throw new NotFoundException();
     return this.userTestResultService.getSkillStatus(idUser);
   }
 
@@ -108,8 +112,8 @@ export class UserTestResultController {
     example: 'uuid-test-result-1',
   })
   @ApiResponse({ status: 200, description: 'Lấy kết quả thành công' })
-  findOne(@Param('idTestResult') idTestResult: string) {
-    return this.userTestResultService.findOne(idTestResult);
+  findOne(@Param('idTestResult') idTestResult: string, @Req() req: AttemptRequest) {
+    return this.userTestResultService.findOne(idTestResult, req.user.userId);
   }
 
   @Get('breakdown/:idTestResult')
@@ -119,10 +123,9 @@ export class UserTestResultController {
   })
   getResultBreakdown(
     @Param('idTestResult') idTestResult: string,
-    @Req() req: any,
+    @Req() req: AttemptRequest,
   ) {
-    const idUser = req?.user?.idUser;
-    return this.userTestResultService.getResultBreakdown(idTestResult, idUser);
+    return this.userTestResultService.getResultBreakdown(idTestResult, req.user.userId);
   }
 
   @Get('get-all-test-results')
@@ -148,8 +151,8 @@ export class UserTestResultController {
     example: 'uuid-test-result-1',
   })
   @ApiResponse({ status: 200, description: 'Lấy dữ liệu thành công' })
-  findALlTestResultAndAnswers(@Param('idTestResult') idTestResult: string) {
-    return this.userTestResultService.getAllAnswerInTestResult(idTestResult);
+  findALlTestResultAndAnswers(@Param('idTestResult') idTestResult: string, @Req() req: AttemptRequest) {
+    return this.userTestResultService.getAllAnswerInTestResult(idTestResult, req.user.userId);
   }
 
   @Delete('delete-test-result/:idTestResult')
@@ -163,8 +166,8 @@ export class UserTestResultController {
     example: 'uuid-test-result-1',
   })
   @ApiResponse({ status: 200, description: 'Xóa thành công' })
-  deleteTestResult(@Param('idTestResult') idTestResult: string) {
-    return this.userTestResultService.deleteTestResult(idTestResult);
+  deleteTestResult(@Param('idTestResult') idTestResult: string, @Req() req: AttemptRequest) {
+    return this.userTestResultService.deleteTestResult(idTestResult, req.user.userId);
   }
 
   @Post('start-test/:idUser/:idTest')
@@ -183,7 +186,8 @@ export class UserTestResultController {
     example: 'uuid-test-1',
   })
   @ApiResponse({ status: 201, description: 'Bắt đầu test thành công' })
-  startTest(@Param('idUser') idUser: string, @Param('idTest') idTest: string) {
+  startTest(@Param('idUser') idUser: string, @Param('idTest') idTest: string, @Req() req: AttemptRequest) {
+    if (req.user.userId !== idUser) throw new NotFoundException();
     return this.userTestResultService.startTest(idUser, idTest);
   }
 
@@ -204,8 +208,27 @@ export class UserTestResultController {
   submitReadingListeningTest(
     @Param('idUser') idUser: string,
     @Body() dto: SubmitTestDto,
+    @Req() req: AttemptRequest,
   ) {
+    if (req.user.userId !== idUser) throw new NotFoundException();
     return this.userTestResultService.submitReadingListeningTest(idUser, dto);
+  }
+
+  @Get(':idTestResult/writing-draft')
+  getWritingDraft(
+    @Param('idTestResult') idTestResult: string,
+    @Req() req: { user: { userId: string } },
+  ) {
+    return this.userTestResultService.getWritingDraft(idTestResult, req.user.userId);
+  }
+
+  @Patch(':idTestResult/writing-draft')
+  saveWritingDraft(
+    @Param('idTestResult') idTestResult: string,
+    @Req() req: { user: { userId: string } },
+    @Body() dto: FinishTestWritingDto,
+  ) {
+    return this.userTestResultService.saveWritingDraft(idTestResult, req.user.userId, dto);
   }
 
   @Patch('finish-test-writing/:idTestResult/:idUser')
@@ -232,7 +255,9 @@ export class UserTestResultController {
     @Param('idTestResult') idTestResult: string,
     @Param('idUser') idUser: string,
     @Body() finishTestWritingDto: FinishTestWritingDto,
+    @Req() req: { user: { userId: string } },
   ) {
+    if (req.user.userId !== idUser) throw new NotFoundException();
     return this.userTestResultService.finishTestWriting(
       idTestResult,
       idUser,
@@ -251,8 +276,8 @@ export class UserTestResultController {
     example: 'uuid-test-result-1',
   })
   @ApiResponse({ status: 200, description: 'Reset test thành công' })
-  resetTest(@Param('idTestResult') idTestResult: string) {
-    return this.userTestResultService.resetTest(idTestResult);
+  resetTest(@Param('idTestResult') idTestResult: string, @Req() req: AttemptRequest) {
+    return this.userTestResultService.resetTest(idTestResult, req.user.userId);
   }
 
   @Patch('finish-test-speaking/:idTestResult/:idUser')
@@ -317,6 +342,7 @@ export class UserTestResultController {
     @Param('idTestResult') idTestResult: string,
     @Param('idUser') idUser: string,
     @Body() finishTestSpeakingDto: FinishTestSpeakingDto,
+    @Req() req: AttemptRequest,
     @UploadedFiles()
     files: {
       part1Audio?: Express.Multer.File[];
@@ -324,6 +350,7 @@ export class UserTestResultController {
       part3Audio?: Express.Multer.File[];
     },
   ) {
+    if (req.user.userId !== idUser) throw new NotFoundException();
     return this.userTestResultService.finishTestSpeaking(
       idTestResult,
       idUser,

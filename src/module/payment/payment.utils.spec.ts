@@ -25,10 +25,12 @@ describe('VnpayUtils', () => {
 
     it('URL-encodes spaces and Vietnamese chars in values', () => {
       const qs = VnpayUtils.sortAndBuildQueryString({
-        vnp_OrderInfo: 'Thanh toan don hang',
+        vnp_OrderInfo: 'Thanh toán đơn hàng',
         vnp_TxnRef: 'T1',
       });
-      expect(qs).toBe('vnp_OrderInfo=Thanh%20toan%20don%20hang&vnp_TxnRef=T1');
+      expect(qs).toBe(
+        'vnp_OrderInfo=Thanh+to%C3%A1n+%C4%91%C6%A1n+h%C3%A0ng&vnp_TxnRef=T1',
+      );
     });
 
     it('also strips vnp_SecureHashType', () => {

@@ -10,7 +10,6 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth } from '@nestjs/swagger';
-import { Public } from 'src/decorator/customize';
 import { JwtAuthGuard } from 'src/auth/passport/jwt-auth.guard';
 import { StudyPlannerService } from './study-planner.service';
 import { CalculatePlanDto } from './dto/calculate-plan.dto';
@@ -22,19 +21,14 @@ import { UpdatePreferenceDto } from './dto/update-preference.dto';
 export class StudyPlannerController {
   constructor(private readonly studyPlannerService: StudyPlannerService) {}
 
-  @Public()
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
   @Post('calculate')
-  async calculatePlan(@Body() dto: CalculatePlanDto): Promise<any> {
-    try {
-      console.log(
-        '[StudyPlanner] calculatePlan called with:',
-        JSON.stringify(dto),
-      );
-      return await this.studyPlannerService.calculatePlan(dto);
-    } catch (error) {
-      console.error('[StudyPlanner] calculatePlan error:', error);
-      throw error;
-    }
+  async calculatePlan(
+    @Body() dto: CalculatePlanDto,
+    @Request() req: { user: { userId: string } },
+  ) {
+    return this.studyPlannerService.calculatePlan({ ...dto, idUser: req.user.userId });
   }
 
   @UseGuards(JwtAuthGuard)

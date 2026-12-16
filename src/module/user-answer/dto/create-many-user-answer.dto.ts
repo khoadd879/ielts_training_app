@@ -1,5 +1,5 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { IsArray, ValidateNested } from 'class-validator';
+import { IsArray, IsBoolean, IsOptional, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
 import { CreateUserAnswerDto } from './create-user-answer.dto';
 
@@ -9,4 +9,8 @@ export class CreateManyUserAnswerDto {
   @ApiProperty({ type: [CreateUserAnswerDto] })
   @Type(() => CreateUserAnswerDto)
   answers: CreateUserAnswerDto[];
+
+  @IsOptional()
+  @IsBoolean()
+  replace?: boolean;
 }

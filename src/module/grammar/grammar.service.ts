@@ -7,13 +7,14 @@ import {
   InternalServerErrorException,
   NotFoundException,
 } from '@nestjs/common';
-import { ProficiencyLevel } from '@prisma/client';
+import { Prisma, ProficiencyLevel } from '@prisma/client';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import type { Cache } from 'cache-manager';
 import { CreateGrammarDto } from './dto/create-grammar.dto';
 import { UpdateGrammarDto } from './dto/update-grammar.dto';
 import { DatabaseService } from 'src/database/database.service';
 import { Role } from '@prisma/client';
+import { fisherYatesShuffle } from 'src/common/shuffle.util';
 
 @Injectable()
 export class GrammarService {
@@ -233,7 +234,10 @@ export class GrammarService {
         })
       : 0;
 
-    // 2. Mastered count = proficiency == "strong" for grammars the user can see.
+    // 2. Mastered count = proficiency == "mastered" (ProficiencyLevel.MASTERED)
+    //    for grammars the user can see. Per CLAUDE.md schema rules, status
+    //    enum values are English. /grammar/dashboard uses the same filter so
+    //    the two endpoints stay consistent.
     const visibleGrammarIds = categoryIds.length
       ? (
           await this.databaseService.grammarsOnCategories.findMany({
@@ -247,7 +251,7 @@ export class GrammarService {
         ? await this.databaseService.userGrammarProficiency.count({
             where: {
               idUser,
-              proficiency: ProficiencyLevel.STRONG,
+              proficiency: ProficiencyLevel.MASTERED,
               idGrammar: { in: visibleGrammarIds },
             },
           })
@@ -448,18 +452,21 @@ export class GrammarService {
       const cefr = this.levelToCefr(g.level as unknown as string);
 
       // Status logic (mirrors the magicpath canvas semantics):
-      //   done       = progress 100 OR proficiency "strong" OR accuracy >= 85
-      //   current    = proficiency "medium" OR (attempted > 0 AND progress < 100)
-      //   available  = never attempted (or only 1-2) AND previous topic done
-      //   locked     = not attempted AND previous topic not done
+      //   done       = progress 100 OR proficiency STRONG OR accuracy >= 85
+      //   current    = proficiency MEDIUM OR (attempted > 0 AND progress < 100)
+      //   available  = never attempted AND previous topic done (or first)
+      //   locked     = never attempted AND previous topic NOT done
+      const isFirst = idx === 0;
+      const previousTopic = idx > 0 ? topics[idx - 1] : null;
+      const previousDone = previousTopic?.status === 'done';
       const status =
         progress >= 100 || prof === ProficiencyLevel.STRONG || accuracy >= 85
           ? 'done'
           : prof === ProficiencyLevel.MEDIUM || attempted > 0
             ? 'current'
-            : idx === 0
+            : isFirst || previousDone
               ? 'available'
-              : 'available'; // simple gate — previous-topic check would need full ordering logic; UI can refine
+              : 'locked';
 
       return {
         id: g.idGrammar,
@@ -577,11 +584,12 @@ export class GrammarService {
 
     // Weak areas = top 3 by violations
     const weakAreas = topicsWithProficiency
+      // Sort by practice wrong count only. The `violations` field is
+      // incremented only by W/S sources (see grammar-tracking.service.ts
+      // saveGrammarViolations); mixing the two would double-count topics
+      // that have both practice + W/S mistakes.
       .filter((t) => t.violations > 0 || t.exercisesWrong > 0)
-      .sort(
-        (a, b) =>
-          b.violations + b.exercisesWrong - (a.violations + a.exercisesWrong),
-      )
+      .sort((a, b) => b.exercisesWrong - a.exercisesWrong)
       .slice(0, 3);
 
     // Calculate overall progress
@@ -619,7 +627,7 @@ export class GrammarService {
 
     const exercises = await this.databaseService.grammarExercise.findMany({
       where: { idGrammar },
-      take: count,
+      take: this.practiceLimit(count),
       orderBy: { order: 'asc' },
     });
 
@@ -628,7 +636,7 @@ export class GrammarService {
         id: ex.id,
         idGrammar: ex.idGrammar,
         type: ex.type,
-        content: ex.content,
+        content: this.stripCorrectAnswer(ex.type, ex.content as Record<string, any>),
         title: grammar.title,
       })),
     };
@@ -668,7 +676,7 @@ export class GrammarService {
           id: e.id,
           idGrammar: e.idGrammar,
           type: e.type,
-          content: e.content,
+          content: this.stripCorrectAnswer(e.type, e.content as Record<string, any>),
         })),
     };
   }
@@ -727,7 +735,7 @@ export class GrammarService {
       case 'cloze': {
         const expected = norm(c.answer);
         return {
-          isCorrect: expected === norm(userAnswer),
+          isCorrect: expected.length > 0 && expected === norm(userAnswer),
           correctAnswer: c.answer,
           explanation: c.hint,
         };
@@ -735,7 +743,7 @@ export class GrammarService {
       case 'transformation': {
         const expected = norm(c.correct);
         return {
-          isCorrect: expected === norm(userAnswer),
+          isCorrect: expected.length > 0 && expected === norm(userAnswer),
           correctAnswer: c.correct,
         };
       }
@@ -745,7 +753,7 @@ export class GrammarService {
           ? c.options[idx]
           : undefined;
         return {
-          isCorrect: Number(userAnswer) === idx,
+          isCorrect: typeof correctText === 'string' && /^\d+$/.test(userAnswer.trim()) && Number(userAnswer) === idx,
           correctAnswer: correctText,
         };
       }
@@ -754,82 +762,71 @@ export class GrammarService {
     }
   }
 
-  // Per-exercise submit: grade → append result → upsert topic proficiency →
-  // upsert SR with SM-2 → recompute proficiency. Returns verdict + SR state.
-  async submitSingleAnswer(
+  /**
+   * Shared per-answer write path used by both submitSingleAnswer (full text)
+   * and submitPractice (bulk binary). Does NOT touch the `violations` field —
+   * that field is reserved for W/S submission sources (see
+   * grammar-tracking.service.ts saveGrammarViolations). Wrong practice answers
+   * still create a UserGrammarViolation row above (caller responsibility).
+   *
+   * Steps:
+   *   1. Append result history
+   *   2. Upsert proficiency counters (consecutiveCorrect + totalAttempts +
+   *      correctCount/wrongCount)
+   *   3. Derive priorRepetitions from history → SM-2 → upsert SR row
+   *
+   * Returns SR state so submitSingleAnswer can surface it. Caller is
+   * responsible for the violation row + recalculateProficiency afterwards.
+   */
+  private async recordAnswer(
     idUser: string,
     idExercise: string,
+    idGrammar: string,
+    isCorrect: boolean,
     userAnswer: string,
-  ) {
-    const exercise = await this.databaseService.grammarExercise.findUnique({
-      where: { id: idExercise },
-      include: { grammar: true },
-    });
-    if (!exercise) {
-      throw new NotFoundException('Grammar exercise not found');
-    }
-
-    // 1. Grade
-    const grade = this.gradeExercise(exercise, userAnswer);
-
-    // 2. Append to per-user history (append-only)
-    await this.databaseService.userGrammarExerciseResult.create({
+    tx: Prisma.TransactionClient,
+  ): Promise<{ srInterval: number; nextReviewAt: Date }> {
+    // 1. Append to per-user history (append-only). Empty answer for the
+    // submitPractice bulk path which doesn't carry user-typed text.
+    await tx.userGrammarExerciseResult.create({
       data: {
         idUser,
         idExercise,
         answer: userAnswer,
-        isCorrect: grade.isCorrect,
+        isCorrect,
       },
     });
 
-    // 2b. Wrong answers also create a UserGrammarViolation so the Weakness
-    // page (which groups by violation count) reflects practice mistakes.
-    // Source = "PRACTICE" — schema is `String`, not an enum, so any value works.
-    if (!grade.isCorrect) {
-      await this.databaseService.userGrammarViolation.create({
-        data: {
-          idUser,
-          idGrammar: exercise.idGrammar,
-          source: 'PRACTICE',
-          submissionId: idExercise,
-          userSentence: userAnswer,
-          correctedSentence: grade.correctAnswer ?? '',
-        },
-      });
-    }
-
-    // 3. Upsert topic-level proficiency counters
-    await this.databaseService.userGrammarProficiency.upsert({
+    // 2. Upsert topic-level proficiency counters (no `violations` increment)
+    await tx.userGrammarProficiency.upsert({
       where: {
-        idUser_idGrammar: { idUser, idGrammar: exercise.idGrammar },
+        idUser_idGrammar: { idUser, idGrammar },
       },
       create: {
         idUser,
-        idGrammar: exercise.idGrammar,
+        idGrammar,
         proficiency: ProficiencyLevel.UNKNOWN,
         totalAttempts: 1,
-        correctCount: grade.isCorrect ? 1 : 0,
-        wrongCount: grade.isCorrect ? 0 : 1,
-        consecutiveCorrect: grade.isCorrect ? 1 : 0,
-        violations: grade.isCorrect ? 0 : 1,
+        correctCount: isCorrect ? 1 : 0,
+        wrongCount: isCorrect ? 0 : 1,
+        consecutiveCorrect: isCorrect ? 1 : 0,
       },
       update: {
         totalAttempts: { increment: 1 },
-        correctCount: grade.isCorrect ? { increment: 1 } : undefined,
-        wrongCount: grade.isCorrect ? undefined : { increment: 1 },
-        violations: grade.isCorrect ? undefined : { increment: 1 },
-        consecutiveCorrect: grade.isCorrect ? { increment: 1 } : 0,
+        correctCount: isCorrect ? { increment: 1 } : undefined,
+        wrongCount: isCorrect ? undefined : { increment: 1 },
+        consecutiveCorrect: isCorrect ? { increment: 1 } : 0,
       },
     });
 
-    // 4. SM-2 update on per-exercise SR row (binary quality: correct=5, wrong=1).
+    // 3. SM-2 update on per-exercise SR row (binary quality: correct=5, wrong=1).
     // `repetitions` (consecutive-correct streak) is not in the schema, so we
     // derive it from the most recent UserGrammarExerciseResult rows: count
     // backwards from the newest until the first `isCorrect=false` (or up to 7).
     // Note: the row we just inserted above is the "current" attempt, so we skip
     // it when measuring the prior streak.
     const recent =
-      await this.databaseService.userGrammarExerciseResult.findMany({
+      await tx.userGrammarExerciseResult.findMany({
         where: { idUser, idExercise },
         orderBy: { attemptedAt: 'desc' },
         take: 8, // 1 current + up to 7 prior
@@ -840,20 +837,20 @@ export class GrammarService {
       else break;
     }
 
-    const prev = await this.databaseService.userGrammarExerciseSR.findUnique({
+    const prev = await tx.userGrammarExerciseSR.findUnique({
       where: { idUser_idExercise: { idUser, idExercise } },
     });
-    const quality = grade.isCorrect ? 5 : 1;
+    const quality = isCorrect ? 5 : 1;
     const next = this.sm2(
       quality,
-      grade.isCorrect ? priorRepetitions : 0,
+      isCorrect ? priorRepetitions : 0,
       prev?.easeFactor ?? 2.5,
       prev?.interval ?? 1,
     );
     const nextReviewAt = new Date(
       Date.now() + next.interval * 24 * 60 * 60 * 1000,
     );
-    await this.databaseService.userGrammarExerciseSR.upsert({
+    await tx.userGrammarExerciseSR.upsert({
       where: { idUser_idExercise: { idUser, idExercise } },
       create: {
         idUser,
@@ -869,20 +866,49 @@ export class GrammarService {
       },
     });
 
-    // 5. Recompute proficiency level from updated counters
-    await this.recalculateProficiency(idUser, exercise.idGrammar);
-    const prof = await this.databaseService.userGrammarProficiency.findUnique({
-      where: { idUser_idGrammar: { idUser, idGrammar: exercise.idGrammar } },
-    });
+    return { srInterval: next.interval, nextReviewAt };
+  }
 
-    return {
-      isCorrect: grade.isCorrect,
-      correctAnswer: grade.correctAnswer,
-      explanation: grade.explanation,
-      nextReviewAt,
-      srInterval: next.interval,
-      proficiency: prof?.proficiency,
-    };
+  async submitSingleAnswer(
+    idUser: string,
+    idExercise: string,
+    userAnswer: string,
+    idGrammar?: string,
+  ) {
+    if (!userAnswer.trim()) throw new BadRequestException('An answer is required');
+    const exercise = await this.databaseService.grammarExercise.findUnique({
+      where: { id: idExercise, ...(idGrammar ? { idGrammar } : {}) },
+    });
+    if (!exercise || (idGrammar && exercise.idGrammar !== idGrammar)) {
+      throw new NotFoundException('Grammar exercise not found');
+    }
+
+    const grade = this.gradeExercise(exercise, userAnswer);
+    const result = await this.databaseService.$transaction(async (tx) => {
+      if (!grade.isCorrect) {
+        await tx.userGrammarViolation.create({
+          data: {
+            idUser,
+            idGrammar: exercise.idGrammar,
+            source: 'PRACTICE',
+            submissionId: idExercise,
+            userSentence: userAnswer,
+            correctedSentence: grade.correctAnswer ?? '',
+          },
+        });
+      }
+      const review = await this.recordAnswer(
+        idUser,
+        idExercise,
+        exercise.idGrammar,
+        grade.isCorrect,
+        userAnswer,
+        tx,
+      );
+      const proficiency = await this.recalculateProficiency(idUser, exercise.idGrammar, tx);
+      return { ...grade, ...review, proficiency };
+    });
+    return result;
   }
 
   async saveViolation(data: {
@@ -951,8 +977,12 @@ export class GrammarService {
     await this.recalculateProficiency(idUser, idGrammar);
   }
 
-  async recalculateProficiency(idUser: string, idGrammar: string) {
-    const prof = await this.databaseService.userGrammarProficiency.findUnique({
+  async recalculateProficiency(
+    idUser: string,
+    idGrammar: string,
+    tx: Prisma.TransactionClient = this.databaseService,
+  ) {
+    const prof = await tx.userGrammarProficiency.findUnique({
       where: { idUser_idGrammar: { idUser, idGrammar } },
     });
     if (!prof) return;
@@ -963,76 +993,89 @@ export class GrammarService {
       prof.totalAttempts,
       prof.consecutiveCorrect,
     );
-
-    await this.databaseService.userGrammarProficiency.update({
+    await tx.userGrammarProficiency.update({
       where: { idUser_idGrammar: { idUser, idGrammar } },
       data: { proficiency: level },
     });
+    return level;
   }
 
-  async getRandomExercises(idUser: string, count: number = 10) {
+  private practiceLimit(count: number) {
+    return Math.max(1, Math.min(count, 50));
+  }
+
+  async getRandomExercises(idUser: string, count = 10, idGrammarCategory?: string) {
+    if (idGrammarCategory) {
+      const category = await this.databaseService.grammarCategory.findUnique({
+        where: { idGrammarCategory },
+        select: { idUser: true },
+      });
+      if (!category) throw new NotFoundException('Category not found');
+      if (category.idUser && category.idUser !== idUser) {
+        throw new ForbiddenException('You cannot view this category');
+      }
+    }
     const exercises = await this.databaseService.grammarExercise.findMany({
-      take: count,
-      orderBy: {
-        createdAt: 'desc',
-      },
-      include: {
-        grammar: true,
+      where: idGrammarCategory
+        ? { grammar: { categories: { some: { idGrammarCategory } } } }
+        : undefined,
+      select: {
+        id: true,
+        idGrammar: true,
+        type: true,
+        content: true,
+        grammar: { select: { title: true } },
       },
     });
 
-    // Shuffle and limit to count
-    return exercises
-      .sort(() => Math.random() - 0.5)
-      .slice(0, count)
-      .map((ex) => ({
-        id: ex.id,
-        idGrammar: ex.idGrammar,
-        type: ex.type,
-        content: ex.content,
-        title: ex.grammar.title,
-      }));
+    return fisherYatesShuffle(exercises).slice(0, this.practiceLimit(count)).map((ex) => ({
+      id: ex.id,
+      idGrammar: ex.idGrammar,
+      type: ex.type,
+      content: this.stripCorrectAnswer(ex.type, ex.content as Record<string, any>),
+      title: ex.grammar.title,
+    }));
   }
 
-  async submitPractice(idUser: string, answers: any[]) {
-    // Update UserGrammarProficiency for each answer + recalculate proficiency level
-    for (const answer of answers) {
-      const exercise = await this.databaseService.grammarExercise.findUnique({
-        where: { id: answer.exerciseId },
-      });
-
-      if (exercise) {
-        await this.databaseService.userGrammarProficiency.upsert({
-          where: {
-            idUser_idGrammar: { idUser, idGrammar: exercise.idGrammar },
-          },
-          update: {
-            totalAttempts: { increment: 1 },
-            correctCount: answer.isCorrect ? { increment: 1 } : undefined,
-            wrongCount: answer.isCorrect ? undefined : { increment: 1 },
-          },
-          create: {
-            idUser,
-            idGrammar: exercise.idGrammar,
-            totalAttempts: 1,
-            correctCount: answer.isCorrect ? 1 : 0,
-            wrongCount: answer.isCorrect ? 0 : 1,
-            proficiency: ProficiencyLevel.UNKNOWN,
-          },
-        });
-        // Recalc proficiency level so /grammar/dashboard hiển thị weak areas đúng
-        await this.recalculateProficiency(idUser, exercise.idGrammar);
-      }
+  /**
+   * Strip correct/answer fields from exercise content for client delivery.
+   * FE must call /grammar/practice/:idGrammar/answer to grade; never trust
+   * client comparison.
+   */
+  private stripCorrectAnswer(
+    type: string,
+    content: Record<string, any>,
+  ): Record<string, any> {
+    const c = { ...content };
+    switch (type) {
+      case 'error_correction':
+        delete c.correct;
+        delete c.explanation;
+        break;
+      case 'cloze':
+        delete c.answer;
+        break;
+      case 'transformation':
+        delete c.correct;
+        break;
+      case 'multiple_choice':
+        // Strip the correct index; keep options as-is so user can pick.
+        // The grading endpoint maps the picked option back to its index.
+        delete c.correct;
+        break;
+      default:
+        break;
     }
+    return c;
+  }
 
-    const correct = answers.filter((a) => a.isCorrect).length;
-    return {
-      summary: {
-        correct,
-        incorrect: answers.length - correct,
-        total: answers.length,
-      },
-    };
+  async submitPractice(idUser: string, answers: { exerciseId: string; userAnswer: string }[]) {
+    let correct = 0;
+    for (const answer of answers) {
+      const result = await this.submitSingleAnswer(idUser, answer.exerciseId, answer.userAnswer);
+      if (result.isCorrect) correct++;
+    }
+    return { summary: { correct, incorrect: answers.length - correct, total: answers.length } };
   }
 
   async findAllInUserCategory(idGrammarCategory: string, idUser: string) {

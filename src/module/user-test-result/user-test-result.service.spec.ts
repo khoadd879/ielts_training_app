@@ -6,6 +6,9 @@ import { StreakService } from '../streak-service/streak-service.service';
 import { UserWritingSubmissionService } from '../user-writing-submission/user-writing-submission.service';
 import { UserSpeakingSubmissionService } from '../user-speaking-submission/user-speaking-submission.service';
 
+import { QuestionTypePerformanceService } from '../question-type-performance/question-type-performance.service';
+import { RabbitMQService } from '../../rabbitmq/rabbitmq.service';
+
 describe('UserTestResultService.findAllTestResults', () => {
   let service: UserTestResultService;
 
@@ -36,6 +39,8 @@ describe('UserTestResultService.findAllTestResults', () => {
         { provide: UserWritingSubmissionService, useValue: mockWritingService },
         { provide: UserSpeakingSubmissionService, useValue: mockSpeakingService },
         { provide: DatabaseService, useValue: mockDb },
+        { provide: QuestionTypePerformanceService, useValue: {} },
+        { provide: RabbitMQService, useValue: {} },
         { provide: CACHE_MANAGER, useValue: mockCache },
       ],
     }).compile();
@@ -83,6 +88,8 @@ describe('UserTestResultService.getBestBandByTest', () => {
         { provide: UserWritingSubmissionService, useValue: mockWritingService },
         { provide: UserSpeakingSubmissionService, useValue: mockSpeakingService },
         { provide: DatabaseService, useValue: mockDb },
+        { provide: QuestionTypePerformanceService, useValue: {} },
+        { provide: RabbitMQService, useValue: {} },
         { provide: CACHE_MANAGER, useValue: mockCache },
       ],
     }).compile();
@@ -124,6 +131,8 @@ describe('UserTestResultService.getSkillStatus', () => {
         { provide: UserWritingSubmissionService, useValue: mockWritingService },
         { provide: UserSpeakingSubmissionService, useValue: mockSpeakingService },
         { provide: DatabaseService, useValue: mockDb },
+        { provide: QuestionTypePerformanceService, useValue: {} },
+        { provide: RabbitMQService, useValue: {} },
         { provide: CACHE_MANAGER, useValue: mockCache },
       ],
     }).compile();
