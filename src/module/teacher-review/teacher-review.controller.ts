@@ -202,17 +202,23 @@ export class TeacherReviewController {
 
   @Get('earnings/:idTeacher')
   @ApiOperation({
-    summary: 'Lấy thu nhập của giáo viên',
-    description: 'Lấy tổng quan thu nhập từ việc chấm bài',
+    summary: 'Lấy thu nhập và thống kê bài chấm của giáo viên',
+    description: 'Lấy tổng thu nhập từ app, thống kê theo tháng (YYYY-MM), xu hướng 6 tháng và chi tiết các bài đã chấm trong tháng',
   })
   @ApiParam({ name: 'idTeacher', description: 'ID của giáo viên' })
-  @ApiResponse({ status: 200, description: 'Thu nhập của giáo viên' })
+  @ApiQuery({
+    name: 'month',
+    required: false,
+    description: 'Tháng cần lọc theo định dạng YYYY-MM (mặc định là tháng hiện tại theo giờ Việt Nam)',
+  })
+  @ApiResponse({ status: 200, description: 'Thu nhập và thống kê của giáo viên' })
   getTeacherEarnings(
     @Param('idTeacher') idTeacher: string,
+    @Query('month') month: string | undefined,
     @Req() req: { user?: { userId?: string } },
   ) {
     this.assertRequestUser(req, idTeacher);
-    return this.teacherReviewService.getTeacherEarnings(idTeacher);
+    return this.teacherReviewService.getTeacherEarnings(idTeacher, month);
   }
 
   @Get('student/check/:idTestResult')
@@ -227,7 +233,7 @@ export class TeacherReviewController {
     @Req() req: { user?: { userId?: string } },
   ) {
     const userId = this.getRequestUserId(req);
-    return this.teacherReviewService.checkExistingTicketForStudent(
+    return this.teacherReviewService.getLatestTicketForStudent(
       idTestResult,
       userId,
     );

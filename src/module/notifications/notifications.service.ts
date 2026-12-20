@@ -9,6 +9,7 @@ import { DatabaseService } from 'src/database/database.service';
 
 export type NotificationType =
   | 'TEST_RESULT'
+  | 'TEACHER_REVIEW_COMPLETED'
   | 'PENDING_REVIEW'
   | 'PENDING_MODERATION';
 
@@ -47,35 +48,76 @@ export class NotificationsService {
 
   private async getForStudent(userId: string): Promise<NotificationsResponse> {
     const since = new Date(Date.now() - SEVEN_DAYS_MS);
-    const results = await this.prisma.userTestResult.findMany({
-      where: {
-        idUser: userId,
-        status: TestStatus.FINISHED,
-        finishedAt: { gte: since },
-      },
-      orderBy: { finishedAt: 'desc' },
-      take: 10,
-      select: {
-        idTestResult: true,
-        bandScore: true,
-        finishedAt: true,
-        test: {
-          select: {
-            title: true,
-            testType: true,
+    const [completedTickets, results] = await Promise.all([
+      this.prisma.teacherReviewTicket.findMany({
+        where: {
+          idUser: userId,
+          status: TeacherReviewStatus.COMPLETED,
+          updatedAt: { gte: since },
+        },
+        orderBy: { updatedAt: 'desc' },
+        take: 10,
+        include: {
+          teacher: { select: { nameUser: true } },
+          testResult: {
+            select: {
+              idTestResult: true,
+              test: { select: { title: true, testType: true } },
+            },
           },
         },
-      },
+      }),
+      this.prisma.userTestResult.findMany({
+        where: {
+          idUser: userId,
+          status: TestStatus.FINISHED,
+          finishedAt: { gte: since },
+        },
+        orderBy: { finishedAt: 'desc' },
+        take: 10,
+        select: {
+          idTestResult: true,
+          bandScore: true,
+          finishedAt: true,
+          test: {
+            select: {
+              title: true,
+              testType: true,
+            },
+          },
+        },
+      }),
+    ]);
+
+    const ticketItems: NotificationItem[] = completedTickets.map((t) => {
+      const testTitle = t.testResult?.test?.title ?? `Bài ${t.type}`;
+      const teacherName = t.teacher?.nameUser ? `GV ${t.teacher.nameUser}` : 'Giáo viên';
+      const bandLabel =
+        typeof t.teacherBandScore === 'number'
+          ? `Band ${t.teacherBandScore.toFixed(1)}`
+          : 'Đã có nhận xét';
+      return {
+        id: `teacher-review-${t.idTicket}`,
+        type: 'TEACHER_REVIEW_COMPLETED',
+        title: `Giáo viên đã chấm bài ${t.type}`,
+        message: `${testTitle} — ${teacherName} chấm ${bandLabel}`,
+        href: `/test/review/${t.idTestResult}?view=teacher`,
+        createdAt: (t.submittedAt ?? t.updatedAt ?? new Date()).toISOString(),
+      };
     });
 
-    const items: NotificationItem[] = results.map((r) => ({
+    const resultItems: NotificationItem[] = results.map((r) => ({
       id: `result-${r.idTestResult}`,
       type: 'TEST_RESULT',
-      title: `Bài ${r.test?.testType ?? ''} đã được chấm`,
+      title: `Bài ${r.test?.testType ?? ''} đã hoàn thành`,
       message: `${r.test?.title ?? 'Bài thi'} — Band ${r.bandScore?.toFixed?.(1) ?? r.bandScore ?? '-'}`,
-      href: '/teacher-review-history',
+      href: `/test/review/${r.idTestResult}`,
       createdAt: (r.finishedAt ?? new Date()).toISOString(),
     }));
+
+    const items = [...ticketItems, ...resultItems]
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .slice(0, 15);
 
     return { unreadCount: items.length, items };
   }

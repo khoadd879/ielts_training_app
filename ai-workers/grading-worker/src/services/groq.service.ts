@@ -1,3 +1,4 @@
+import { speakingAudioFile } from './speaking-audio';
 import Groq from 'groq-sdk';
 
 // Models verified against the project's GROQ_API_KEY_* (probe 2026-09-04):
@@ -93,7 +94,7 @@ export class GroqService {
     audioBuffer: Buffer,
     model: string = 'whisper-large-v3',
   ): Promise<string> {
-    const file = new File([audioBuffer], 'audio.webm', { type: 'audio/webm' });
+    const file = speakingAudioFile(audioBuffer);
 
     const response = await this.client.audio.transcriptions.create({
       file,

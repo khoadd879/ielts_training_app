@@ -1,25 +1,23 @@
 import {
-  Controller,
-  Get,
-  Post,
   Body,
-  Patch,
+  Controller,
+  ForbiddenException,
+  Get,
   Param,
-  Delete,
+  Post,
+  Req,
+  UploadedFile,
   UseInterceptors,
 } from '@nestjs/common';
-import { UserSpeakingSubmissionService } from './user-speaking-submission.service';
-import { CreateUserSpeakingSubmissionDto } from './dto/create-user-speaking-submission.dto';
-import { UpdateUserSpeakingSubmissionDto } from './dto/update-user-speaking-submission.dto';
-import { ApiBearerAuth, ApiBody, ApiConsumes } from '@nestjs/swagger';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { ApiBearerAuth, ApiBody, ApiConsumes } from '@nestjs/swagger';
+import { CreateUserSpeakingSubmissionDto } from './dto/create-user-speaking-submission.dto';
+import { UserSpeakingSubmissionService } from './user-speaking-submission.service';
 
 @ApiBearerAuth()
 @Controller('user-speaking-submission')
 export class UserSpeakingSubmissionController {
-  constructor(
-    private readonly userSpeakingSubmissionService: UserSpeakingSubmissionService,
-  ) {}
+  constructor(private readonly userSpeakingSubmissionService: UserSpeakingSubmissionService) {}
 
   @Post('create-speaking-submission')
   @UseInterceptors(FileInterceptor('audioUrl'))
@@ -35,30 +33,31 @@ export class UserSpeakingSubmissionController {
     },
   })
   create(
-    @Body() createUserSpeakingSubmissionDto: CreateUserSpeakingSubmissionDto,
-    audioUrl?: Express.Multer.File,
+    @Body() dto: CreateUserSpeakingSubmissionDto,
+    @Req() req: { user: { userId: string } },
+    @UploadedFile() file?: Express.Multer.File,
   ) {
-    return this.userSpeakingSubmissionService.create(
-      createUserSpeakingSubmissionDto,
-      audioUrl,
-    );
+    if (dto.idUser !== req.user.userId) throw new ForbiddenException();
+    return this.userSpeakingSubmissionService.create(dto, file);
   }
 
   @Get('get-speaking-submission/:idSpeakingSubmission')
-  findOne(@Param('idSpeakingSubmission') idSpeakingSubmission: string) {
-    return this.userSpeakingSubmissionService.findOne(idSpeakingSubmission);
+  findOne(
+    @Param('idSpeakingSubmission') idSpeakingSubmission: string,
+    @Req() req: { user: { userId: string } },
+  ) {
+    return this.userSpeakingSubmissionService.findOne(idSpeakingSubmission, req.user.userId);
   }
 
   @Get(':id/status')
-  async getSpeakingStatus(@Param('id') id: string) {
-    const submission = await this.userSpeakingSubmissionService.findOne(id);
-
+  async getSpeakingStatus(@Param('id') id: string, @Req() req: { user: { userId: string } }) {
+    const { data } = await this.userSpeakingSubmissionService.findOne(id, req.user.userId);
     return {
       idSpeakingSubmission: id,
-      status: submission.data.aiGradingStatus,
-      aiOverallScore: submission.data.aiOverallScore,
-      transcript: submission.data.transcript,
-      aiDetailedFeedback: submission.data.aiDetailedFeedback,
+      status: data.aiGradingStatus,
+      aiOverallScore: data.aiOverallScore,
+      transcript: data.transcript,
+      aiDetailedFeedback: data.aiDetailedFeedback,
     };
   }
 }

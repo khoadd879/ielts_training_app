@@ -1,8 +1,11 @@
 FROM node:22-alpine AS build
 WORKDIR /app
-COPY package.json package-lock.json* ./
+COPY ai-workers/moderation-worker/package.json ai-workers/moderation-worker/package-lock.json ./
 RUN npm ci
-COPY . .
+COPY prisma ./prisma
+RUN npx prisma generate
+COPY ai-workers/moderation-worker/tsconfig.json ./
+COPY ai-workers/moderation-worker/src ./src
 RUN npm run build
 
 FROM node:22-alpine

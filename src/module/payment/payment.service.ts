@@ -5,6 +5,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { PaymentStatus } from '@prisma/client';
 import { DatabaseService } from 'src/database/database.service';
 import { CreditsService } from '../credits/credits.service';
 import { SubscriptionService } from '../subscription/subscription.service';
@@ -20,10 +21,9 @@ export class PaymentService {
   private readonly isSandbox: boolean;
 
   // VNPay endpoints
-  private readonly VNP_URL =
-    'https://sandbox.vnpayment.vn/paymentv2/vpcpay.html';
+  private readonly VNP_URL: string;
   private readonly VNP_API_URL =
-    'https://sandbox.vnpayment.vn/merchant_webapi/api/transaction';
+    'https://sandbox.vnpaytest.vn/merchant_webapi/api/transaction';
 
   constructor(
     private readonly configService: ConfigService,
@@ -33,6 +33,9 @@ export class PaymentService {
   ) {
     this.vnpTmnCode = this.configService.get('VNPAY_TMN_CODE') ?? '';
     this.vnpHashSecret = this.configService.get('VNPAY_HASH_SECRET') ?? '';
+    this.VNP_URL =
+      this.configService.get('VNPAY_URL') ||
+      'https://sandbox.vnpaytest.vn/paymentv2/vpcpay.html';
     this.vnpReturnUrl = this.configService.get('VNPAY_RETURN_URL') ?? '';
     this.vnpIpnUrl = this.configService.get('VNPAY_IPN_URL') ?? '';
     this.isSandbox = this.configService.get('VNPAY_SANDBOX', 'true') === 'true';
@@ -155,175 +158,170 @@ export class PaymentService {
   }
 
   /**
-   * Browser return — display flow.
-   *
-   * Provisioning is done by IPN by default (since the user can close the tab
-   * before this fires). However, in dev/demo we also provision here when
-   * VNPay's IPN URL hasn't been registered for the merchant yet — handler is
-   * idempotent against IPN, so no double-credit if both fire.
+   * Verify the browser callback and provision when the merchant has no IPN.
+   * The displayed result comes from the persisted order.
    */
   async handleVnpayReturn(query: Record<string, string>): Promise<{
     success: boolean;
+    status: PaymentStatus;
     message: string;
     vnpTxnRef?: string;
     amount?: number;
   }> {
-    if (!VnpayUtils.verifySignature(query, this.vnpHashSecret)) {
-      return { success: false, message: 'Invalid signature' };
+    if (
+      !this.vnpHashSecret ||
+      !VnpayUtils.verifySignature(query, this.vnpHashSecret)
+    ) {
+      return { success: false, status: 'FAILED', message: 'Invalid signature' };
     }
 
-    const responseCode = query['vnp_ResponseCode'];
     const vnpTxnRef = query['vnp_TxnRef'];
-    const amount = parseInt(query['vnp_Amount'], 10) / 100;
+    if (!vnpTxnRef) {
+      return { success: false, status: 'FAILED', message: 'Order not found' };
+    }
+    const payment = await this.db.paymentTransaction.findUnique({
+      where: { vnpTxnRef },
+    });
+    if (!payment) {
+      return { success: false, status: 'FAILED', message: 'Order not found' };
+    }
+    if (String(Math.round(payment.amount * 100)) !== query['vnp_Amount']) {
+      return { success: false, status: 'FAILED', message: 'Invalid amount' };
+    }
 
-    if (responseCode === '00') {
-      // Best-effort provision; ignore result, IPN will retry if this fails.
-      try {
-        await this.handleVnpayIpn(query);
-      } catch (err: any) {
-        this.logger.warn(
-          `Return-side provisioning failed for ${vnpTxnRef}: ${err.message}`,
-        );
-      }
-      return {
-        success: true,
-        message: 'Payment successful',
-        vnpTxnRef,
-        amount,
-      };
+    let persisted = payment;
+    if (
+      payment.status === 'PENDING' &&
+      query['vnp_ResponseCode'] &&
+      query['vnp_TransactionStatus']
+    ) {
+      await this.handleVnpayIpn(query);
+      persisted =
+        (await this.db.paymentTransaction.findUnique({
+          where: { vnpTxnRef },
+        })) ?? payment;
     }
 
     return {
-      success: false,
-      message: this.mapResponseCode(responseCode),
+      success: persisted.status === 'SUCCESS',
+      status: persisted.status,
+      message:
+        persisted.status === 'SUCCESS'
+          ? 'Payment successful'
+          : persisted.status === 'PENDING'
+            ? 'Payment confirmation pending'
+            : (persisted.errorMessage ?? 'Payment unsuccessful'),
       vnpTxnRef,
-      amount,
+      amount: persisted.amount,
     };
   }
 
+  async getPaymentStatus(idUser: string, vnpTxnRef: string) {
+    const payment = await this.db.paymentTransaction.findUnique({
+      where: { vnpTxnRef, idUser },
+      select: { status: true, packageType: true, vnpResponseCode: true },
+    });
+    if (!payment) throw new NotFoundException('Order not found');
+    return payment;
+  }
+
   /**
-   * IPN (server-to-server). Idempotent: provisions credits/subscription
-   * exactly once, even if VNPay retries the callback.
-   *
-   * RspCode reference (per VNPay spec):
-   *   00 — confirm success / order processed
-   *   01 — order not found
-   *   02 — order already confirmed
-   *   04 — invalid amount
-   *   97 — invalid signature
-   *   99 — other error
+   * Confirm the order and grant the purchase in one database transaction.
+   * A failed grant rolls back the claim so VNPay can retry.
    */
   async handleVnpayIpn(
     query: Record<string, string>,
   ): Promise<{ RspCode: string; Message: string }> {
-    if (!VnpayUtils.verifySignature(query, this.vnpHashSecret)) {
+    if (
+      !this.vnpHashSecret ||
+      !VnpayUtils.verifySignature(query, this.vnpHashSecret)
+    ) {
       return { RspCode: '97', Message: 'Invalid signature' };
     }
 
     const vnpTxnRef = query['vnp_TxnRef'];
     const responseCode = query['vnp_ResponseCode'];
     const transactionStatus = query['vnp_TransactionStatus'];
-    const amountVnp = parseInt(query['vnp_Amount'], 10);
-
-    const payment = await this.db.paymentTransaction.findUnique({
-      where: { vnpTxnRef },
-    });
-    if (!payment) {
-      return { RspCode: '01', Message: 'Order not found' };
+    if (!vnpTxnRef) return { RspCode: '01', Message: 'Order not found' };
+    if (!responseCode || !transactionStatus) {
+      return { RspCode: '99', Message: 'Incomplete callback' };
     }
 
-    // Amount tampering check — server-recorded amount * 100 must match VNPay
-    if (Math.round(payment.amount * 100) !== amountVnp) {
-      await this.db.paymentTransaction.update({
-        where: { idTransaction: payment.idTransaction },
-        data: {
-          status: 'FAILED',
-          errorMessage: 'Amount mismatch',
-          rawCallback: query as any,
-        },
-      });
-      return { RspCode: '04', Message: 'Invalid amount' };
-    }
+    try {
+      return await this.db.$transaction(async (tx) => {
+        const payment = await tx.paymentTransaction.findUnique({
+          where: { vnpTxnRef },
+        });
+        if (!payment) return { RspCode: '01', Message: 'Order not found' };
+        if (String(Math.round(payment.amount * 100)) !== query['vnp_Amount']) {
+          return { RspCode: '04', Message: 'Invalid amount' };
+        }
+        if (payment.status !== 'PENDING') {
+          return { RspCode: '02', Message: 'Order already confirmed' };
+        }
 
-    // Idempotency: already SUCCESS → return 02 (already confirmed)
-    if (payment.status === 'SUCCESS') {
-      return { RspCode: '02', Message: 'Order already confirmed' };
-    }
+        // The conditional update locks the row until commit. Old claims on
+        // orders still marked PENDING are eligible for retry.
+        const now = new Date();
+        const { count } = await tx.paymentTransaction.updateMany({
+          where: { idTransaction: payment.idTransaction, status: 'PENDING' },
+          data: { processedAt: now },
+        });
+        if (count === 0) {
+          return { RspCode: '02', Message: 'Order already confirmed' };
+        }
 
-    // Atomic claim: mark the row as in-flight via processedAt.
-    // status stays PENDING throughout claim→success/fail; processedAt IS NULL
-    // is the only thing that distinguishes "unclaimed" from "claimed".
-    // If count === 0, another IPN already claimed (or status moved off PENDING).
-    const { count: claimCount } = await this.db.paymentTransaction.updateMany({
-      where: {
-        idTransaction: payment.idTransaction,
-        status: 'PENDING',
-        processedAt: null,
-      },
-      data: { processedAt: new Date() },
-    });
-    if (claimCount === 0) {
-      return { RspCode: '02', Message: 'Order already confirmed or processing' };
-    }
-
-    // Failure path: persist + return 00 to stop VNPay retry
-    if (responseCode !== '00' || transactionStatus !== '00') {
-      await this.db.paymentTransaction.update({
-        where: { idTransaction: payment.idTransaction },
-        data: {
-          status: 'FAILED',
+        const callback = {
           vnpResponseCode: responseCode,
           vnpTransactionNo: query['vnp_TransactionNo'] ?? null,
           vnpBankCode: query['vnp_BankCode'] ?? null,
           vnpPayDate: query['vnp_PayDate'] ?? null,
-          errorMessage: this.mapResponseCode(responseCode),
-          rawCallback: query as any,
-        },
-      });
-      return { RspCode: '00', Message: 'Order processed' };
-    }
+          rawCallback: query,
+        };
+        if (responseCode !== '00' || transactionStatus !== '00') {
+          await tx.paymentTransaction.update({
+            where: { idTransaction: payment.idTransaction },
+            data: {
+              ...callback,
+              status: 'FAILED',
+              errorMessage:
+                responseCode === '00'
+                  ? `VNPay transaction status: ${transactionStatus}`
+                  : this.mapResponseCode(responseCode),
+            },
+          });
+          return { RspCode: '00', Message: 'Order processed' };
+        }
 
-    // Success path — provision atomically
-    try {
-      await this.db.$transaction(async (tx) => {
         let idCreditTransaction: string | null = null;
         let idSubscription: string | null = null;
-
         if (payment.packageType === 'CREDIT') {
-          const r = await this.creditsService.creditFromPayment(tx, {
-            idTransaction: payment.idTransaction,
-            idUser: payment.idUser,
-            idCreditPackage: payment.idCreditPackage,
-          });
-          idCreditTransaction = r.idTransaction;
+          const credit = await this.creditsService.creditFromPayment(
+            tx,
+            payment,
+          );
+          idCreditTransaction = credit.idTransaction;
         } else {
-          const r = await this.subscriptionService.activateFromPayment(tx, {
-            idTransaction: payment.idTransaction,
-            idUser: payment.idUser,
-            idSubscriptionPackage: payment.idSubscriptionPackage,
-          });
-          idSubscription = r.idSubscription;
+          const subscription =
+            await this.subscriptionService.activateFromPayment(tx, payment);
+          idSubscription = subscription.idSubscription;
         }
 
         await tx.paymentTransaction.update({
           where: { idTransaction: payment.idTransaction },
           data: {
+            ...callback,
             status: 'SUCCESS',
-            paidAt: new Date(),
-            vnpResponseCode: responseCode,
-            vnpTransactionNo: query['vnp_TransactionNo'] ?? null,
-            vnpBankCode: query['vnp_BankCode'] ?? null,
-            vnpPayDate: query['vnp_PayDate'] ?? null,
+            paidAt: now,
+            errorMessage: null,
             idCreditTransaction,
             idSubscription,
-            rawCallback: query as any,
           },
         });
+        return { RspCode: '00', Message: 'Confirm Success' };
       });
-
-      return { RspCode: '00', Message: 'Confirm Success' };
-    } catch (err: any) {
-      this.logger.error(`Provision failed for ${vnpTxnRef}: ${err.message}`);
+    } catch (err: unknown) {
+      this.logger.error(`Provision failed for ${vnpTxnRef}`, err);
       return { RspCode: '99', Message: 'Provision failed' };
     }
   }

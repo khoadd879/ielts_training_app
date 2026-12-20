@@ -5,7 +5,9 @@ import {
   IsOptional,
   IsString,
   Min,
+  ValidateNested,
 } from 'class-validator';
+import { Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export class VocabAnswerDto {
@@ -28,6 +30,8 @@ export class CompleteDailyVocabDto {
     type: [VocabAnswerDto],
   })
   @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => VocabAnswerDto)
   answers: VocabAnswerDto[];
 }
 

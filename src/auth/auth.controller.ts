@@ -56,7 +56,7 @@ export class AuthController {
   @ApiBody({ type: ResendOtpDTO })
   @Public()
   @Throttle({ default: { limit: 3, ttl: 60000 } })
-  async resendOtp(@Body() body: { email: string; type: 'OTP' | 'RESET_LINK' }) {
+  async resendOtp(@Body() body: ResendOtpDTO) {
     return this.authService.resendOtp(body.email, body.type);
   }
 
@@ -86,17 +86,10 @@ export class AuthController {
   @ApiBody({ type: ResetPasswordDto })
   @Public()
   @Throttle({ default: { limit: 5, ttl: 60000 } })
-  async resetPassword(
-    @Body()
-    body: {
-      email: string;
-      otp: string;
-      newPassword: string;
-      confirmPassword: string;
-    },
-  ) {
+  async resetPassword(@Body() body: ResetPasswordDto) {
     return this.authService.resetPassword(
       body.email,
+      body.otp,
       body.newPassword,
       body.confirmPassword,
     );
@@ -125,12 +118,19 @@ export class AuthController {
   async googleCallback(@Req() req, @Res() res) {
     const data = await this.authService.login(req.user);
 
-    const token = data.data.access_token;
-    const user = encodeURIComponent(JSON.stringify(data.data.user));
-    const frontendUrl =
-      this.configService.get<string>('FRONTEND_URL') || 'http://localhost:3001';
+    const frontendUrl = (
+      this.configService.get<string>('FRONTEND_URL') || 'http://localhost:2999'
+    ).replace(/\/+$/, '');
 
-    return res.redirect(`${frontendUrl}/login?token=${token}&user=${user}`);
+    const params = new URLSearchParams({
+      token: data.data.access_token,
+      user: JSON.stringify(data.data.user),
+    });
+    if (data.data.refresh_token) {
+      params.set('refreshToken', data.data.refresh_token);
+    }
+
+    return res.redirect(`${frontendUrl}/login?${params.toString()}`);
   }
 
   @Post('reset-token')

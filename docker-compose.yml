@@ -26,11 +26,14 @@ services:
       CLOUDINARY_API_SECRET: ${CLOUDINARY_API_SECRET}
       CLOUDINARY_NAME: ${CLOUDINARY_NAME}
       AI_MICROSERVICE_SECRET: ${AI_MICROSERVICE_SECRET}
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET:-}
       VNPAY_TMN_CODE: ${VNPAY_TMN_CODE}
       VNPAY_HASH_SECRET: ${VNPAY_HASH_SECRET}
+      VNPAY_URL: ${VNPAY_URL:-https://sandbox.vnpaytest.vn/paymentv2/vpcpay.html}
       VNPAY_RETURN_URL: ${VNPAY_RETURN_URL}
       VNPAY_IPN_URL: ${VNPAY_IPN_URL}
       VNPAY_SANDBOX: ${VNPAY_SANDBOX:-true}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:2999}
       NODE_ENV: ${NODE_ENV:-production}
       REDIS_HOST: 127.0.0.1
       REDIS_PORT: 6380
@@ -104,6 +107,27 @@ services:
       retries: 3
     restart: unless-stopped
 
+  writing-model:
+    build:
+      context: ./ai-workers/writing-model
+      network: host
+    network_mode: host
+    environment:
+      HF_HUB_CACHE: /models/huggingface/hub
+      WRITING_MODEL_ADAPTER: /models/writing-adapter
+      WRITING_MODEL_DEVICE: ${WRITING_MODEL_DEVICE:-auto}
+      WRITING_MODEL_PORT: ${WRITING_MODEL_PORT:-11435}
+    volumes:
+      - ${WRITING_ADAPTER_DIRECTORY:-../training-workspace/outputs/qwen2.5-7b-ielts-lora}:/models/writing-adapter:ro
+      - ${WRITING_HF_HUB_CACHE:-${HOME}/.cache/huggingface/hub}:/models/huggingface/hub:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ['WRITING_MODEL_PORT'] + '/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+    restart: unless-stopped
+
   # AI Workers (all use shared ai-workers/.env)
   ai-grading-worker:
     build:
@@ -119,10 +143,15 @@ services:
       PORT: 3001
       NODE_ENV: ${NODE_ENV:-production}
       DATABASE_URL: ${DATABASE_URL}
+      AI_MICROSERVICE_SECRET: ${AI_MICROSERVICE_SECRET}
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET:-}
       RABBITMQ_URL: amqp://guest:guest@127.0.0.1:5672
+      WRITING_MODEL_URL: http://127.0.0.1:${WRITING_MODEL_PORT:-11435}
     depends_on:
       rabbitmq:
         condition: service_healthy
+      writing-model:
+        condition: service_started
     restart: unless-stopped
 
   ai-chatbot-worker:
@@ -138,6 +167,7 @@ services:
     environment:
       PORT: 3002
       NODE_ENV: ${NODE_ENV:-production}
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
       RABBITMQ_URL: amqp://guest:guest@127.0.0.1:5672
     depends_on:
       rabbitmq:
@@ -160,6 +190,25 @@ services:
       RABBITMQ_URL: amqp://guest:guest@127.0.0.1:5672
     depends_on:
       rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  ai-moderation-worker:
+    build:
+      context: .
+      dockerfile: ./ai-workers/moderation-worker/Dockerfile
+      network: host
+    container_name: ai-moderation-worker
+    network_mode: host
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      RABBITMQ_URL: amqp://guest:guest@127.0.0.1:5672
+      REDIS_URL: redis://127.0.0.1:6380
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     restart: unless-stopped
 

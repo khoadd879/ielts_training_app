@@ -1,133 +1,74 @@
-import { Channel } from 'amqplib';
-import { GradingWriteMessage } from '@ai-workers/shared/types/messages';
-import { createGroqService } from '../services/groq.service';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { GradingWriteMessage } from '@ai-workers/shared/types/messages';
+import { createLocalLLMService, WritingModelBusyError } from '../services/local-llm.service';
 import { createNeonService } from '../services/neon.service';
-import { buildWritingPrompt, WritingGradingResult } from '../prompts/writing.prompt';
+import { parseWritingResult } from '../services/writing-result';
+import { buildWritingPrompt } from '../prompts/writing.prompt';
 
-const RETRY_CONFIG = {
-  maxRetries: 3,
-  backoffMs: [1000, 2000, 4000],
-};
+const MAX_ATTEMPTS = 3;
 
-export async function processWriteGrading(
-  msg: GradingWriteMessage,
-  channel: Channel,
-): Promise<void> {
-  const groq = createGroqService();
+export async function processWriteGrading(msg: GradingWriteMessage): Promise<void> {
   const neon = createNeonService();
 
-  let lastError: unknown;
+  try {
+    const llm = createLocalLLMService();
+    const grammarList = await neon.getGrammarList();
+    const prompt = buildWritingPrompt(msg.submissionText, msg.prompt, msg.type, grammarList);
+    const revision = [msg.submissionId, msg.submissionText, msg.gradingRevision] as const;
+    let result: ReturnType<typeof parseWritingResult> | undefined;
+    let compactResponse = false;
 
-  for (let attempt = 0; attempt < RETRY_CONFIG.maxRetries; attempt++) {
-    try {
-      const prompt = buildWritingPrompt(
-        msg.submissionText,
-        msg.prompt,
-        msg.type,
-      );
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      try {
+        const response = await llm.chatcompletion(prompt, compactResponse);
+        compactResponse = true;
+        result = parseWritingResult(response);
+        break;
+      } catch (error) {
+        if (error instanceof WritingModelBusyError) throw error;
+        console.error(`Local Writing grading attempt ${attempt}/${MAX_ATTEMPTS} failed`, {
+          submissionId: msg.submissionId,
+          error: error instanceof SyntaxError ? 'Invalid model JSON' : (error as Error).message,
+        });
+        if (attempt < MAX_ATTEMPTS) await delay(1000 * attempt);
+      }
+    }
 
-      const responseText = await groq.chatcompletion(prompt);
-
-      const cleanJson = responseText
-        .replace(/```json/gi, '')
-        .replace(/```/g, '')
-        .trim();
-
-      const result = JSON.parse(cleanJson) as WritingGradingResult;
-
-      // Calculate overall score as average of 4 criteria
-      const overallScore = Math.round(
-        (result.taskAchievement.score +
-          result.coherenceAndCohesion.score +
-          result.lexicalResource.score +
-          result.grammaticalRangeAndAccuracy.score) /
-          4 *
-          2,
-      ) / 2;
-
-      await neon.updateWritingSubmission(msg.submissionId, {
+    if (result) {
+      const applied = await neon.updateWritingSubmission(...revision, {
         aiGradingStatus: 'COMPLETED',
-        aiOverallScore: overallScore,
-        aiDetailedFeedback: {
-          taskAchievement: result.taskAchievement,
-          coherenceAndCohesion: result.coherenceAndCohesion,
-          lexicalResource: result.lexicalResource,
-          grammaticalRangeAndAccuracy: result.grammaticalRangeAndAccuracy,
-          generalFeedback: result.generalFeedback,
-          detailedCorrections: result.detailedCorrections ?? [],
-        },
+        aiOverallScore: result.overallScore,
+        aiDetailedFeedback: result.feedback,
         gradedAt: new Date(),
       });
 
-      // Aggregate to UserTestResult.bandScore when all sibling submissions
-      // are terminal (see neon.service.ts.aggregateTestResultIfReady).
-      await neon.aggregateTestResultIfReady(msg.submissionId);
-
-      // Save grammar violations for tracking
-      if (result.grammarViolations && result.grammarViolations.length > 0) {
-        await neon.saveGrammarViolations(
-          msg.userId,
-          'WRITING',
-          msg.submissionId,
-          result.grammarViolations,
-        );
+      if (applied && result.grammarViolations.length) {
+        try {
+          await neon.saveGrammarViolations(msg.userId, 'WRITING', msg.submissionId, result.grammarViolations);
+        } catch (error) {
+          console.error('Failed to store Writing grammar violations:', error);
+        }
       }
-
-      await neon.disconnect();
       return;
+    }
+
+    const applied = await neon.updateWritingSubmission(...revision, {
+      aiGradingStatus: 'FAILED',
+      aiOverallScore: 0,
+      aiDetailedFeedback: { error: 'Local Writing model could not grade the submission' },
+      gradedAt: new Date(),
+    });
+    if (!applied) return;
+
+    try {
+      const submission = await neon.getWritingSubmissionWithRefund(msg.submissionId);
+      if (!submission) return;
+      if (msg.usedSubscriptionQuota) await neon.refundSubscriptionQuota(submission.idUser, 1);
+      if (submission.idCreditTransaction) await neon.refundCredits(submission.idUser, 0, msg.submissionId);
     } catch (error) {
-      lastError = error;
-      console.error(
-        `Attempt ${attempt + 1}/${RETRY_CONFIG.maxRetries} failed:`,
-        error,
-      );
-
-      if (attempt < RETRY_CONFIG.maxRetries - 1) {
-        await new Promise((resolve) =>
-          setTimeout(resolve, RETRY_CONFIG.backoffMs[attempt]),
-        );
-      }
+      console.error('Failed to refund Writing grading credits or quota:', error);
     }
+  } finally {
+    await neon.disconnect();
   }
-
-  console.error('All retries exhausted for write grading:', lastError);
-
-  await neon.updateWritingSubmission(msg.submissionId, {
-    aiGradingStatus: 'FAILED',
-    aiOverallScore: 0,
-    aiDetailedFeedback: {
-      error:
-        lastError instanceof Error ? lastError.message : String(lastError),
-    },
-    gradedAt: new Date(),
-  });
-
-  // Aggregate on FAILED too so partially-graded testResults can still resolve
-  // a bandScore (FAILED contributes 0).
-  await neon.aggregateTestResultIfReady(msg.submissionId);
-
-  // Refund credits or subscription quota for failed grading
-  try {
-    const submission = await neon.getWritingSubmissionWithRefund(msg.submissionId);
-
-    if (submission) {
-      // REFUND OPTION 1: Subscription quota (if was used)
-      if (msg.usedSubscriptionQuota) {
-        await neon.refundSubscriptionQuota(submission.idUser, 1);
-        console.log(`Refunded 1 subscription quota for user ${submission.idUser}`);
-      }
-
-      // REFUND OPTION 2: Credits (if credit transaction was used)
-      if (submission.idCreditTransaction) {
-        await neon.refundCredits(submission.idUser, 0, msg.submissionId);
-        console.log(`Refunded credits for user ${submission.idUser}`);
-      }
-    }
-  } catch (refundError) {
-    console.error('Failed to refund credits/quota:', refundError);
-  }
-  // Don't rethrow - grading already failed, we don't want to retry the refund
-
-  await neon.disconnect();
-  throw lastError;
 }

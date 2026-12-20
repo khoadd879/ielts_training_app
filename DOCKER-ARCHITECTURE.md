@@ -34,7 +34,8 @@ Tất cả container dùng `network_mode: host` → truy cập nhau qua `127.0.0
 | `ngrok` | host | Tunnel localhost → public URL để VNPay sandbox gọi IPN callback. |
 | `redis` | 6380→6379 | Cache, session, rate-limit, pub/sub. Volume `redis_data` persist. |
 | `rabbitmq` | 5672, 15672 | Queue chính. Volume `rabbitmq_data` persist. UI quản lý ở `:15672` (guest/guest). |
-| `ai-grading-worker` | 3001 | Chấm điểm bài IELTS (writing/speaking) qua LLM. |
+| `ai-grading-worker` | 3001 | Nhận bài Writing và Speaking từ RabbitMQ, lưu điểm và nhận xét. |
+| `writing-model` | 11435 | Phục vụ Qwen2.5-7B + LoRA đã train qua HTTP loopback. |
 | `ai-chatbot-worker` | 3002 | Trả lời hỏi đáp học viên. |
 | `ai-embedding-worker` | 3003 | Sinh vector embedding cho chatbot RAG. |
 | `docling-serve` | 5001 | REST API convert PDF scan → text/markdown. |
@@ -46,8 +47,29 @@ Tất cả container dùng `network_mode: host` → truy cập nhau qua `127.0.0
 3. **Volume persistence** — `redis_data`, `rabbitmq_data` named volume → restart container không mất dữ liệu.
 4. **Env injection** — App chính đọc `.env` ở root (DATABASE_URL, JWT, VNPay, Gemini, Groq, Cloudinary...). Worker đọc `./ai-workers/.env` riêng.
 5. **Build cache** — Worker share `context: ./ai-workers` → build layer chung, đỡ tốn dung lượng image.
-6. **Scale** — Muốn grading nhanh hơn → `docker compose up --scale ai-grading-worker=N`. RabbitMQ round-robin phân job.
+6. **Writing concurrency** — Worker nhận một bài Writing cùng lúc qua channel riêng. Service model xử lý một yêu cầu tại một thời điểm.
 7. **Graceful shutdown** — Worker có handler `SIGTERM/SIGINT` → đóng channel + connection trước khi exit. Health server báo status cho Docker healthcheck.
+
+## Chấm Writing bằng model nội bộ
+
+Worker nhận `grading.write` sau khi `writing-model` sẵn sàng. Nó gửi bài tới `127.0.0.1:11435`, kiểm tra đủ bốn band rubric rồi lưu kết quả theo revision của bài nộp. `USE_GRADING_POOL` điều khiển đường chấm Speaking.
+
+Compose đọc adapter `../training-workspace/outputs/qwen2.5-7b-ielts-lora` và cache Hugging Face `~/.cache/huggingface/hub` ở chế độ chỉ đọc. Cache cần chứa model nền `unsloth/Qwen2.5-7B-Instruct-bnb-4bit` trước khi khởi động. Đặt `WRITING_ADAPTER_DIRECTORY` và `WRITING_HF_HUB_CACHE` trong `.env` nếu đã lưu trọng số ở vị trí khác. Service nạp trọng số từ các tệp local.
+
+Chạy stack chấm điểm với GPU NVIDIA và NVIDIA Container Toolkit từ thư mục backend:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.writing-gpu.yml up -d --build ai-grading-worker
+curl -fsS http://127.0.0.1:11435/health
+```
+
+Để thử nhanh đường khởi động trên host bằng môi trường Python đã dùng khi train, chạy từ thư mục backend:
+
+```sh
+../training-workspace/.venv/bin/python ai-workers/writing-model/server.py
+```
+
+Service tự chọn CUDA khi khả dụng. Có thể đặt `WRITING_MODEL_DEVICE=cpu` để thử trên CPU, với thời gian suy luận dài hơn. `WRITING_MODEL_URL` cấu hình địa chỉ service cho worker chạy trực tiếp trên host. Compose đặt URL theo `WRITING_MODEL_PORT`.
 
 ## Embedding worker — mục đích và flow
 
@@ -74,7 +96,8 @@ Tên queue `CHATBOT_EMBED` + type `ChatbotEmbedMessage` → mục đích rõ rà
 
 | Chức năng | Worker | Cần embedding? |
 |-----------|--------|----------------|
-| Chấm điểm writing/speaking | `ai-grading-worker` | Không. Gửi bài làm cho LLM (Groq/Gemini) → nhận về band score + feedback. So sánh kiểu rubric, không search. |
+| Chấm điểm Writing | `ai-grading-worker` | Không. Dùng model LoRA chạy nội bộ. |
+| Chấm điểm Speaking | `ai-grading-worker` | Không. Dùng pipeline Speaking với Groq và acoustic scoring nếu đã cấu hình. |
 | Chatbot trả lời | `ai-chatbot-worker` | **Có**. Cần search trong tài liệu IELTS để lấy context trả lời. |
 
 Grading worker hoàn toàn độc lập — không dùng embedding, không dùng Supabase vector, chỉ gọi LLM chấm trực tiếp.

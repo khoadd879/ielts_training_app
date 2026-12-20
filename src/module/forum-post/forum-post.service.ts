@@ -11,8 +11,7 @@ import { CloudinaryService } from 'src/cloudinary/cloudinary.service';
 import { ConfigService } from '@nestjs/config';
 import { SystemConfigService } from 'src/module/system-config/system-config.service';
 import { GoogleGenAI } from '@google/genai';
-import { RabbitMQService } from 'src/rabbitmq/rabbitmq.service';
-import { ForumModerationStatus, Prisma, Role } from '@prisma/client';
+import { ForumModerationStatus, Role } from '@prisma/client';
 import { ReviewForumPostDto } from './dto/review-forum-post.dto';
 
 type ForumModerationMeta = {
@@ -40,10 +39,10 @@ export class ForumPostService {
     private readonly cloudinaryService: CloudinaryService,
     private readonly configService: ConfigService,
     private readonly systemConfigService: SystemConfigService,
-    private readonly rabbitMQService: RabbitMQService,
   ) {}
 
   async existingUser(idUser: string) {
+    if (!idUser) throw new BadRequestException('User ID is required');
     const existingUser = await this.databaseService.user.findUnique({
       where: { idUser },
     });
@@ -83,10 +82,22 @@ export class ForumPostService {
   }
 
   private cleanGeminiResponse(rawText: string) {
-    return rawText
+    const cleaned = rawText
       .replace(/```json/gi, '')
       .replace(/```/g, '')
       .trim();
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      return cleaned.slice(firstBrace, lastBrace + 1);
+    }
+    return cleaned;
+  }
+
+  private normalizeConfidence(value: unknown, fallback = 70) {
+    if (typeof value !== 'number' || Number.isNaN(value)) return fallback;
+    const scaled = value > 0 && value <= 1 ? value * 100 : value;
+    return this.clamp(Math.round(scaled), 0, 100);
   }
 
   private isModeratorRole(role?: Role) {
@@ -200,6 +211,7 @@ Return STRICT JSON only (no markdown):
 
 Rules:
 - score is integer from 0 to 100.
+- confidence is integer from 0 to 100.
 - High quality + safe + relevant IELTS content should be high score.
 - Spam, off-topic, abusive, unsafe content should be low score.
 - explanation must be concise in Vietnamese.
@@ -225,7 +237,11 @@ ${content}
       reasons.push('Nội dung quá ngắn hoặc trống.');
     }
 
-    if (blockedTerms.some((term) => normalized.includes(term))) {
+    const normalizedTerms = blockedTerms
+      .map((term) => term.trim().toLowerCase())
+      .filter((term) => term.length > 0);
+
+    if (normalizedTerms.some((term) => normalized.includes(term))) {
       reasons.push('Phát hiện từ khóa có rủi ro spam/vi phạm.');
     }
 
@@ -321,10 +337,7 @@ ${content}
         status,
         score,
         meta: {
-          confidence:
-            typeof parsed.confidence === 'number'
-              ? this.clamp(Math.round(parsed.confidence), 0, 100)
-              : 70,
+          confidence: this.normalizeConfidence(parsed.confidence, 70),
           explanation:
             typeof parsed.explanation === 'string' && parsed.explanation.trim()
               ? parsed.explanation.trim()
@@ -468,27 +481,22 @@ ${content}
       fileUrl = uploadResult.secure_url;
     }
 
+    const moderation = await this.scorePostWithGemini(
+      content,
+      forumThread.title,
+      Boolean(fileUrl),
+    );
+
     const createdPost = await this.databaseService.forumPost.create({
       data: {
         idForumThreads,
         idUser,
         content,
         file: fileUrl,
-        moderationStatus: ForumModerationStatus.PENDING,
-        moderationScore: null,
-        moderationMeta: Prisma.JsonNull,
+        moderationStatus: moderation.status,
+        moderationScore: moderation.score,
+        moderationMeta: moderation.meta,
       },
-    });
-
-    // Enqueue moderation (non-blocking). Worker will call scorePostWithGemini
-    // and update the row when the AI result lands.
-    await this.rabbitMQService.publishModerationForum({
-      postId: createdPost.idForumPost,
-      userId: idUser,
-      content,
-      threadTitle: forumThread.title,
-      hasAttachment: Boolean(fileUrl),
-      enqueuedAt: new Date().toISOString(),
     });
 
     const data = await this.getForumPostWithRelations(
@@ -498,10 +506,10 @@ ${content}
     if (!data) throw new BadRequestException('Forum post not found');
 
     return {
-      message: 'Forum Post created, moderation pending',
+      message: 'Forum Post created successfully',
       data: this.transformPost(data),
-      moderationStatus: 'pending',
-      status: 202,
+      moderationStatus: this.mapModerationStatusToApi(moderation.status),
+      status: 201,
     };
   }
 
@@ -706,41 +714,35 @@ ${content}
       fileUrl = uploadResult.secure_url;
     }
 
-    // Re-moderate: clear any prior AI/moderator decision and enqueue the
-    // new content for async scoring. Worker will call scorePostWithGemini
-    // and update the row when the AI result lands.
+    // Re-moderate synchronously with quick-checks + Gemini using current policy.
+    const moderation = await this.scorePostWithGemini(
+      content,
+      forumThread.title,
+      Boolean(fileUrl),
+    );
+
     await this.databaseService.forumPost.update({
       where: { idForumPost },
       data: {
         idForumThreads,
-        idUser,
         content,
         file: fileUrl,
-        moderationStatus: ForumModerationStatus.PENDING,
-        moderationScore: null,
-        moderationMeta: Prisma.JsonNull,
+        moderationStatus: moderation.status,
+        moderationScore: moderation.score,
+        moderationMeta: moderation.meta,
         reviewedBy: null,
         reviewedAt: null,
       },
-    });
-
-    await this.rabbitMQService.publishModerationForum({
-      postId: idForumPost,
-      userId: idUser,
-      content,
-      threadTitle: forumThread.title,
-      hasAttachment: Boolean(fileUrl),
-      enqueuedAt: new Date().toISOString(),
     });
 
     const data = await this.getForumPostWithRelations(idForumPost, idUser);
     if (!data) throw new BadRequestException('Forum post not found');
 
     return {
-      message: 'Forum Post updated, moderation pending',
+      message: 'Forum Post updated successfully',
       data: this.transformPost(data),
-      moderationStatus: 'pending',
-      status: 202,
+      moderationStatus: this.mapModerationStatusToApi(moderation.status),
+      status: 200,
     };
   }
 

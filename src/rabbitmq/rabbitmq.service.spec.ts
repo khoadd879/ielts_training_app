@@ -35,6 +35,7 @@ describe('RabbitMQService', () => {
     (amqp.connect as jest.Mock).mockResolvedValue({
       createChannel: jest.fn().mockResolvedValue(mockChannel),
       close: jest.fn(),
+      on: jest.fn(),
     });
 
     const module: TestingModule = await Test.createTestingModule({
@@ -50,6 +51,23 @@ describe('RabbitMQService', () => {
     }).compile();
 
     service = module.get<RabbitMQService>(RabbitMQService);
+  });
+
+  it('waits for the grading performance binding before startup resolves', async () => {
+    let finishBinding: () => void;
+    mockChannel.bindQueue.mockImplementation((queue) => {
+      if (queue === QUEUES.GRADING_TRACK_PERF) {
+        return new Promise<void>((resolve) => { finishBinding = resolve; });
+      }
+    });
+    let ready = false;
+    const startup = service.onModuleInit().then(() => { ready = true; });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(mockChannel.assertQueue).toHaveBeenCalledWith(QUEUES.GRADING_TRACK_PERF, { durable: true });
+    expect(mockChannel.bindQueue).toHaveBeenCalledWith(QUEUES.GRADING_TRACK_PERF, EXCHANGES.GRADING, ROUTING_KEYS.TRACK_PERF);
+    expect(ready).toBe(false);
+    finishBinding!();
+    await startup;
   });
 
   it('exposes a chatbot reply subscription API', () => {

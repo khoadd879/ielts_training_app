@@ -9,7 +9,6 @@ import {
   Req,
   UseInterceptors,
   UploadedFile,
-  HttpCode,
 } from '@nestjs/common';
 import type { Request } from 'express';
 import { ForumPostService } from './forum-post.service';
@@ -25,7 +24,6 @@ export class ForumPostController {
   constructor(private readonly forumPostService: ForumPostService) {}
 
   @Post('create-forum-post')
-  @HttpCode(202)
   @UseInterceptors(
     FileInterceptor('file', {
       fileFilter: (req, file, callback) => {
@@ -99,7 +97,6 @@ export class ForumPostController {
   }
 
   @Patch('update-forum-post/:idForumPost')
-  @HttpCode(202)
   @UseInterceptors(
     FileInterceptor('file', {
       fileFilter: (req, file, callback) => {
@@ -137,9 +134,12 @@ export class ForumPostController {
   @Delete('delete-forum-post/:idForumPost')
   remove(
     @Param('idForumPost') idForumPost: string,
-    @Body('idUser') idUser: string,
+    @Req() req: Request,
+    @Body('idUser') idUser?: string,
   ) {
-    return this.forumPostService.removeForumPost(idForumPost, idUser);
+    const reqUser = req.user as { userId?: string; idUser?: string } | undefined;
+    const effectiveUserId = reqUser?.userId ?? reqUser?.idUser ?? idUser ?? '';
+    return this.forumPostService.removeForumPost(idForumPost, effectiveUserId);
   }
 
   @Delete('moderator-delete-forum-post/:idForumPost/:idUser')

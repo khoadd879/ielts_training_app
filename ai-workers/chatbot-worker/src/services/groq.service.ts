@@ -42,7 +42,7 @@ export class MultiKeyGroqService {
       tool_call_id?: string;
       tool_calls?: any[];
     }>,
-    model: string = 'llama-3.3-70b-versatile',
+    model: string = process.env.GROQ_CHAT_RESPONSE_MODEL || 'openai/gpt-oss-120b',
     tools?: any[],
     toolChoice?: any
   ): Promise<any> {

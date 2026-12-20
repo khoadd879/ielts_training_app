@@ -43,7 +43,7 @@ function resolveCandidateUrls(): string[] {
  * both can be configured the same way regardless of whether they run on host
  * (where `rabbitmq` hostname may not resolve) or inside Docker (where it does).
  */
-async function connectWithFallback(): Promise<{ conn: amqp.Connection; channel: amqp.Channel }> {
+async function connectWithFallback() {
   const urls = resolveCandidateUrls();
   const attempts: string[] = [];
   for (const url of urls) {
@@ -96,6 +96,7 @@ export async function setupRabbitMQ(_connectionUrl?: string) {
     deadLetterExchange: 'dlx.exchange',
     deadLetterRoutingKey: ROUTING_KEYS.FAILED,
   });
+  await channel.assertQueue(QUEUES.GRADING_TRACK_PERF, { durable: true });
   await channel.assertQueue(QUEUES.GRADING_FAILED, { durable: true });
 
   // Chatbot queues
@@ -104,12 +105,13 @@ export async function setupRabbitMQ(_connectionUrl?: string) {
   await channel.assertQueue(QUEUES.CHATBOT_REPLY, { durable: true });
 
   // Bind queues to exchanges
-  channel.bindQueue(QUEUES.GRADING_WRITE, EXCHANGES.GRADING, ROUTING_KEYS.WRITE);
-  channel.bindQueue(QUEUES.GRADING_SPEAK, EXCHANGES.GRADING, ROUTING_KEYS.SPEAK);
-  channel.bindQueue(QUEUES.GRADING_FAILED, 'dlx.exchange', ROUTING_KEYS.FAILED);
-  channel.bindQueue(QUEUES.CHATBOT_ASK, EXCHANGES.CHATBOT, ROUTING_KEYS.ASK);
-  channel.bindQueue(QUEUES.CHATBOT_EMBED, EXCHANGES.CHATBOT, ROUTING_KEYS.EMBED);
-  channel.bindQueue(QUEUES.CHATBOT_REPLY, EXCHANGES.CHATBOT, ROUTING_KEYS.REPLY);
+  await channel.bindQueue(QUEUES.GRADING_WRITE, EXCHANGES.GRADING, ROUTING_KEYS.WRITE);
+  await channel.bindQueue(QUEUES.GRADING_SPEAK, EXCHANGES.GRADING, ROUTING_KEYS.SPEAK);
+  await channel.bindQueue(QUEUES.GRADING_TRACK_PERF, EXCHANGES.GRADING, ROUTING_KEYS.TRACK_PERF);
+  await channel.bindQueue(QUEUES.GRADING_FAILED, 'dlx.exchange', ROUTING_KEYS.FAILED);
+  await channel.bindQueue(QUEUES.CHATBOT_ASK, EXCHANGES.CHATBOT, ROUTING_KEYS.ASK);
+  await channel.bindQueue(QUEUES.CHATBOT_EMBED, EXCHANGES.CHATBOT, ROUTING_KEYS.EMBED);
+  await channel.bindQueue(QUEUES.CHATBOT_REPLY, EXCHANGES.CHATBOT, ROUTING_KEYS.REPLY);
 
   return { conn, channel };
 }

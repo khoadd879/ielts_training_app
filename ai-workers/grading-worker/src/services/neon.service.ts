@@ -1,24 +1,28 @@
 import { PrismaClient } from '@prisma/client';
 
-const GRAMMAR_TOPIC_IDS: Record<string, string> = {
-  'subject_verb': 'Subject-Verb Agreement',
-  'verb_tenses': 'Verb Tenses',
-  'articles': 'Articles (a/an/the)',
-  'prepositions': 'Prepositions',
-  'conditionals': 'Conditionals',
-  'passive_voice': 'Passive Voice',
-  'relative_clauses': 'Relative Clauses',
-  'sentence_structure': 'Sentence Structure',
-  'word_forms': 'Word Forms',
-  'connectors': 'Connectors/Coherence',
-};
-
 export interface GrammarViolation {
-  topicId: string;
+  idGrammar: string;
   userSentence: string;
   correctedSentence: string;
   explanation?: string;
 }
+
+export interface GrammarOption {
+  idGrammar: string;
+  title: string;
+}
+
+const GRAMMAR_CACHE_TTL_MS = 5 * 60 * 1000;
+
+interface GrammarCache {
+  data: GrammarOption[] | null;
+  expiresAt: number;
+}
+
+const grammarCache: GrammarCache = {
+  data: null,
+  expiresAt: 0,
+};
 
 export class NeonService {
   private prisma: PrismaClient;
@@ -33,23 +37,66 @@ export class NeonService {
     });
   }
 
+  async getGrammarList(): Promise<GrammarOption[]> {
+    if (grammarCache.data && grammarCache.expiresAt > Date.now()) {
+      return grammarCache.data;
+    }
+    const list = await this.prisma.grammar.findMany({
+      select: { idGrammar: true, title: true },
+      orderBy: { title: 'asc' },
+    });
+    grammarCache.data = list;
+    grammarCache.expiresAt = Date.now() + GRAMMAR_CACHE_TTL_MS;
+    return list;
+  }
+
+  invalidateGrammarCache(): void {
+    grammarCache.data = null;
+    grammarCache.expiresAt = 0;
+  }
+
+  async isWritingGradingPending(submissionId: string, submissionText: string, revision?: string): Promise<boolean> {
+    const submission = await this.prisma.userWritingSubmission.findFirst({
+      where: { idWritingSubmission: submissionId, submissionText, gradingRevision: revision ?? null, aiGradingStatus: 'PENDING' },
+      select: { idWritingSubmission: true },
+    });
+    return Boolean(submission);
+  }
+
+  async isSpeakingGradingPending(submissionId: string, revision?: string): Promise<boolean> {
+    const submission = await this.prisma.userSpeakingSubmission.findFirst({
+      where: { idSpeakingSubmission: submissionId, gradingRevision: revision ?? null, aiGradingStatus: 'PENDING' },
+      select: { idSpeakingSubmission: true },
+    });
+    return Boolean(submission);
+  }
+
   async updateWritingSubmission(
     submissionId: string,
+    submissionText: string,
+    gradingRevision: string | undefined,
     data: {
       aiGradingStatus: 'COMPLETED' | 'FAILED';
       aiOverallScore: number;
       aiDetailedFeedback: any;
       gradedAt: Date;
     },
-  ): Promise<void> {
-    await this.prisma.userWritingSubmission.update({
-      where: { idWritingSubmission: submissionId },
+  ): Promise<boolean> {
+    const result = await this.prisma.userWritingSubmission.updateMany({
+      where: {
+        idWritingSubmission: submissionId,
+        submissionText,
+        gradingRevision: gradingRevision ?? null,
+        aiGradingStatus: 'PENDING',
+      },
       data,
     });
+    return result.count === 1;
   }
 
   async updateSpeakingSubmission(
     submissionId: string,
+    gradingRevision: string | undefined,
     data: {
       aiGradingStatus: 'COMPLETED' | 'FAILED';
       transcript?: string;
@@ -57,11 +104,12 @@ export class NeonService {
       aiDetailedFeedback: any;
       gradedAt: Date;
     },
-  ): Promise<void> {
-    await this.prisma.userSpeakingSubmission.update({
-      where: { idSpeakingSubmission: submissionId },
+  ): Promise<boolean> {
+    const result = await this.prisma.userSpeakingSubmission.updateMany({
+      where: { idSpeakingSubmission: submissionId, gradingRevision: gradingRevision ?? null, aiGradingStatus: 'PENDING' },
       data,
     });
+    return result.count === 1;
   }
 
   async disconnect(): Promise<void> {
@@ -98,37 +146,48 @@ export class NeonService {
     });
     if (!sub?.idTestResult) return;
 
-    const submissions = await this.prisma.userWritingSubmission.findMany({
-      where: { idTestResult: sub.idTestResult },
-      select: {
-        aiGradingStatus: true,
-        aiOverallScore: true,
-        writingTask: { select: { taskType: true } },
-      },
-    });
+    await this.prisma.$transaction(async (tx) => {
+      const attempts = await tx.$queryRaw<{ idTestResult: string }[]>`
+        SELECT "idTestResult"
+        FROM "UserTestResult"
+        WHERE "idTestResult" = ${sub.idTestResult} AND "status" = 'FINISHED'
+        FOR UPDATE
+      `;
+      if (!attempts.length) return;
+      const idTestResult = attempts[0].idTestResult;
 
-    if (submissions.length === 0) return;
+      const submissions = await tx.userWritingSubmission.findMany({
+        where: { idTestResult },
+        select: {
+          aiGradingStatus: true,
+          aiOverallScore: true,
+          writingTask: { select: { taskType: true } },
+        },
+      });
 
-    const allDone = submissions.every(
-      (s) =>
-        s.aiGradingStatus === 'COMPLETED' || s.aiGradingStatus === 'FAILED',
-    );
-    if (!allDone) return;
+      if (submissions.length === 0) return;
 
-    let scoreTask1 = 0;
-    let scoreTask2 = 0;
-    for (const s of submissions) {
-      const score =
-        s.aiGradingStatus === 'COMPLETED' ? s.aiOverallScore ?? 0 : 0;
-      if (s.writingTask.taskType === 'TASK1') scoreTask1 = score;
-      else if (s.writingTask.taskType === 'TASK2') scoreTask2 = score;
-    }
-    const rawScore = (scoreTask1 + scoreTask2 * 2) / 3;
-    const bandScore = Math.round(rawScore * 2) / 2;
+      const allDone = submissions.every(
+        (s) =>
+          s.aiGradingStatus === 'COMPLETED' || s.aiGradingStatus === 'FAILED',
+      );
+      if (!allDone) return;
 
-    await this.prisma.userTestResult.update({
-      where: { idTestResult: sub.idTestResult },
-      data: { bandScore },
+      let scoreTask1 = 0;
+      let scoreTask2 = 0;
+      for (const s of submissions) {
+        const score =
+          s.aiGradingStatus === 'COMPLETED' ? s.aiOverallScore ?? 0 : 0;
+        if (s.writingTask.taskType === 'TASK1') scoreTask1 = score;
+        else if (s.writingTask.taskType === 'TASK2') scoreTask2 = score;
+      }
+      const rawScore = (scoreTask1 + scoreTask2 * 2) / 3;
+      const bandScore = Math.round(rawScore * 2) / 2;
+
+      await tx.userTestResult.update({
+        where: { idTestResult },
+        data: { bandScore },
+      });
     });
   }
 
@@ -145,37 +204,25 @@ export class NeonService {
     });
     if (!sub?.idTestResult) return;
 
-    const submissions = await this.prisma.userSpeakingSubmission.findMany({
-      where: { idTestResult: sub.idTestResult },
-      select: {
-        aiGradingStatus: true,
-        aiOverallScore: true,
-        speakingTask: { select: { part: true } },
-      },
-    });
+    await this.prisma.$transaction(async (tx) => {
+      const attempts = await tx.$queryRaw<{ idTestResult: string }[]>`
+        SELECT "idTestResult"
+        FROM "UserTestResult"
+        WHERE "idTestResult" = ${sub.idTestResult} AND "status" = 'FINISHED'
+        FOR UPDATE
+      `;
+      if (!attempts.length) return;
+      const { idTestResult } = attempts[0];
+      const submissions = await tx.userSpeakingSubmission.findMany({
+        where: { idTestResult },
+        select: { aiGradingStatus: true, aiOverallScore: true },
+      });
+      if (!submissions.length || submissions.some((row) => row.aiGradingStatus === 'PENDING' || row.aiGradingStatus === 'GRADING')) return;
 
-    if (submissions.length === 0) return;
-
-    const allDone = submissions.every(
-      (s) =>
-        s.aiGradingStatus === 'COMPLETED' || s.aiGradingStatus === 'FAILED',
-    );
-    if (!allDone) return;
-
-    let sum = 0;
-    let count = 0;
-    for (const s of submissions) {
-      const score =
-        s.aiGradingStatus === 'COMPLETED' ? s.aiOverallScore ?? 0 : 0;
-      sum += score;
-      count++;
-    }
-    const rawScore = count > 0 ? sum / count : 0;
-    const bandScore = Math.round(rawScore * 2) / 2;
-
-    await this.prisma.userTestResult.update({
-      where: { idTestResult: sub.idTestResult },
-      data: { bandScore },
+      const score = submissions.reduce((sum, row) =>
+        sum + (row.aiGradingStatus === 'COMPLETED' ? row.aiOverallScore ?? 0 : 0), 0);
+      const bandScore = Math.round((score / submissions.length) * 2) / 2;
+      await tx.userTestResult.update({ where: { idTestResult }, data: { bandScore } });
     });
   }
 
@@ -259,37 +306,46 @@ export class NeonService {
     submissionId: string,
     grammarViolations: GrammarViolation[],
   ): Promise<void> {
+    if (grammarViolations.length === 0) return;
+
+    // Verify each idGrammar exists in DB before inserting. Catch LLM-hallucinated UUIDs.
+    const ids = [...new Set(grammarViolations.map((v) => v.idGrammar).filter(Boolean))];
+    if (ids.length === 0) return;
+
+    const existing = await this.prisma.grammar.findMany({
+      where: { idGrammar: { in: ids } },
+      select: { idGrammar: true },
+    });
+    const validIds = new Set(existing.map((g) => g.idGrammar));
+
     for (const v of grammarViolations) {
-      const topicTitle = GRAMMAR_TOPIC_IDS[v.topicId];
-      if (!topicTitle) continue;
+      if (!v.idGrammar || !validIds.has(v.idGrammar)) {
+        console.warn('[saveGrammarViolations] skipping unknown idGrammar', {
+          submissionId,
+          source,
+          idGrammar: v.idGrammar,
+        });
+        continue;
+      }
 
-      // Find grammar id by title
-      const grammar = await this.prisma.grammar.findFirst({
-        where: { title: { contains: topicTitle.split(' ')[0] } },
-      });
-
-      if (!grammar) continue;
-
-      // Create violation record
       await this.prisma.userGrammarViolation.create({
         data: {
           idUser: userId,
           source,
-          idGrammar: grammar.idGrammar,
+          idGrammar: v.idGrammar,
           submissionId,
           userSentence: v.userSentence,
           correctedSentence: v.correctedSentence,
         },
       });
 
-      // Update proficiency wrong count
       await this.prisma.userGrammarProficiency.upsert({
-        where: { idUser_idGrammar: { idUser: userId, idGrammar: grammar.idGrammar } },
+        where: { idUser_idGrammar: { idUser: userId, idGrammar: v.idGrammar } },
         update: { wrongCount: { increment: 1 } },
         create: {
           idUser: userId,
-          idGrammar: grammar.idGrammar,
-          proficiency: 'unknown',
+          idGrammar: v.idGrammar,
+          proficiency: 'UNKNOWN',
           wrongCount: 1,
           totalAttempts: 1,
         },

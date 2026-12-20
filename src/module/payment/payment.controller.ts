@@ -4,6 +4,7 @@ import {
   Post,
   Body,
   Query,
+  Param,
   UseGuards,
   Request,
   Res,
@@ -67,33 +68,40 @@ export class PaymentController {
     });
   }
 
-  /**
-   * VNPay return URL (browser redirected here after payment).
-   * Provisions credit/subscription (idempotent with IPN), then either
-   * redirects to FRONTEND_URL/payment/{success,failed} if configured, or
-   * returns JSON for direct API/Swagger testing.
-   * GET /payment/vnpay/return
-   */
+  @Get('vnpay/status/:vnpTxnRef')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  async getPaymentStatus(
+    @Request() req: any,
+    @Param('vnpTxnRef') vnpTxnRef: string,
+  ) {
+    return this.paymentService.getPaymentStatus(req.user.userId, vnpTxnRef);
+  }
+
   @Public()
   @Get('vnpay/return')
-  async vnpayReturn(@Query() query: any, @Res() res: Response) {
+  async vnpayReturn(
+    @Query() query: Record<string, string>,
+    @Res() res: Response,
+  ) {
     const result = await this.paymentService.handleVnpayReturn(query);
     const frontend = process.env.FRONTEND_URL;
 
     if (!frontend) {
-      // Demo / no-frontend mode — render JSON so the result is visible in browser.
-      return res.status(result.success ? 200 : 400).json(result);
+      const statusCode = result.success
+        ? 200
+        : result.status === 'PENDING'
+          ? 202
+          : 400;
+      return res.status(statusCode).json(result);
     }
 
-    if (result.success) {
-      return res.redirect(
-        `${frontend}/payment/success?txnRef=${result.vnpTxnRef}&amount=${result.amount}`,
-      );
-    }
+    const params = result.vnpTxnRef
+      ? new URLSearchParams({ txnRef: result.vnpTxnRef })
+      : new URLSearchParams();
+    const search = params.size ? `?${params}` : '';
     return res.redirect(
-      `${frontend}/payment/failed?message=${encodeURIComponent(
-        result.message,
-      )}`,
+      `${frontend.replace(/\/$/, '')}/subscription/return${search}`,
     );
   }
 

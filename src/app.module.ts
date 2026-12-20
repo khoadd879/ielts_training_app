@@ -9,6 +9,8 @@ import { APP_GUARD } from '@nestjs/core';
 import { JwtAuthGuard } from './auth/passport/jwt-auth.guard';
 import { MailerModule } from '@nestjs-modules/mailer';
 import { VocabularyModule } from './module/vocabulary/vocabulary.module';
+import { ClozeModule } from './module/cloze/cloze.module';
+import { VocabPoolModule } from './module/vocab-pool/vocab-pool.module';
 import { WeaknessModule } from './module/weakness/weakness.module';
 
 import { CloudinaryModule } from './cloudinary/cloudinary.module';
@@ -54,7 +56,7 @@ import { PaymentModule } from './module/payment/payment.module';
 import { SubscriptionModule } from './module/subscription/subscription.module';
 import { NotificationsModule } from './module/notifications/notifications.module';
 
-import * as redisStore from 'cache-manager-redis-store';
+import { createRedisKeyvStore } from './core/cache/redis-keyv.store';
 import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
 import { ScheduleModule } from '@nestjs/schedule';
 
@@ -73,6 +75,8 @@ import { ScheduleModule } from '@nestjs/schedule';
     ConfigModule.forRoot({ isGlobal: true }),
     AuthModule,
     VocabularyModule,
+    ClozeModule,
+    VocabPoolModule,
     WeaknessModule,
     CloudinaryModule,
     TestModule,
@@ -104,9 +108,8 @@ import { ScheduleModule } from '@nestjs/schedule';
     CacheModule.registerAsync({
       isGlobal: true,
       useFactory: () => ({
-        store: redisStore as any,
-        url: process.env.REDIS_URL,
-        ttl: 86400, // 1 day
+        stores: [createRedisKeyvStore()],
+        ttl: 86_400_000, // 24 hours in ms
       }),
     }),
     WritingTaskModule,

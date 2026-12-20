@@ -3,10 +3,10 @@ import { ChatbotAskMessage, EXCHANGES, ROUTING_KEYS } from '@ai-workers/shared/t
 import { publishMessage } from '@ai-workers/shared/config/rabbitmq';
 import { createGroqService } from '../services/groq.service';
 import { createSupabaseService } from '../services/supabase.service';
-import { buildRagSystemPrompt, formatConversationHistory, IELTS_TOOLS } from '../prompts/rag.prompt';
+import { buildRagSynthesisSystemPrompt, buildRagSystemPrompt, formatConversationHistory, IELTS_TOOLS } from '../prompts/rag.prompt';
 
-const TOOL_ROUTER_MODEL = 'llama-3.1-8b-instant';
-const CHAT_RESPONSE_MODEL = 'llama-3.3-70b-versatile';
+const TOOL_ROUTER_MODEL = process.env.GROQ_TOOL_ROUTER_MODEL || 'openai/gpt-oss-120b';
+const CHAT_RESPONSE_MODEL = process.env.GROQ_CHAT_RESPONSE_MODEL || 'openai/gpt-oss-120b';
 
 interface ToolCall {
   id?: string;
@@ -134,13 +134,26 @@ export async function processChatbotAsk(
       })
     );
 
-    // Step 6: Add tool results to messages
-    messages.push(initialResponse.choices[0]?.message);
-    messages.push(...toolResults);
+    // Step 6: Build clean synthesis messages (no tool definitions/tool_calls) to avoid Groq tool_use_failed
+    const retrievedContext = toolResults
+      .map((item) => item.content)
+      .filter((text) => Boolean(text && text.trim()))
+      .join('\n\n---\n\n');
 
-    // Step 7: Second LLM call - generate final answer with tool results
+    const finalMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+      buildRagSynthesisSystemPrompt(),
+    ];
+    if (historyText) {
+      finalMessages.push({ role: 'user', content: `Conversation history:\n${historyText}` });
+    }
+    finalMessages.push({
+      role: 'user',
+      content: `Retrieved IELTS knowledge:\n${retrievedContext || 'No matching documents found.'}\n\nUser question:\n${msg.message}`,
+    });
+
+    // Step 7: Second LLM call - generate final answer from retrieved context
     const finalResponse = await groq.chatcompletion(
-      messages,
+      finalMessages,
       CHAT_RESPONSE_MODEL
     );
 

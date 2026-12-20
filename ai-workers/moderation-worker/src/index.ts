@@ -1,5 +1,4 @@
 import 'dotenv/config';
-import 'dotenv/config';
 import { connect } from 'amqplib';
 
 const EXCHANGES = {
@@ -31,6 +30,7 @@ async function main() {
   const ch = await conn.createChannel();
   await ch.prefetch(4);
 
+  await ch.assertExchange('dlx.exchange', 'direct', { durable: true });
   await ch.assertExchange(EXCHANGES.MODERATION, 'direct', { durable: true });
   await ch.assertExchange(EXCHANGES.VOCAB, 'direct', { durable: true });
   await ch.assertQueue(QUEUES.MODERATION_FORUM, {
@@ -43,10 +43,10 @@ async function main() {
     deadLetterExchange: 'dlx.exchange',
     deadLetterRoutingKey: ROUTING_KEYS.FAILED,
   });
-  ch.bindQueue(QUEUES.MODERATION_FORUM, EXCHANGES.MODERATION, ROUTING_KEYS.MODERATION_FORUM);
-  ch.bindQueue(QUEUES.VOCAB_SUGGEST, EXCHANGES.VOCAB, ROUTING_KEYS.VOCAB_SUGGEST);
+  await ch.bindQueue(QUEUES.MODERATION_FORUM, EXCHANGES.MODERATION, ROUTING_KEYS.MODERATION_FORUM);
+  await ch.bindQueue(QUEUES.VOCAB_SUGGEST, EXCHANGES.VOCAB, ROUTING_KEYS.VOCAB_SUGGEST);
 
-  ch.consume(QUEUES.MODERATION_FORUM, async (msg) => {
+  await ch.consume(QUEUES.MODERATION_FORUM, async (msg) => {
     if (!msg) return;
     try {
       const payload = JSON.parse(msg.content.toString());
@@ -58,7 +58,7 @@ async function main() {
     }
   });
 
-  ch.consume(QUEUES.VOCAB_SUGGEST, async (msg) => {
+  await ch.consume(QUEUES.VOCAB_SUGGEST, async (msg) => {
     if (!msg) return;
     try {
       const payload = JSON.parse(msg.content.toString());

@@ -1,5 +1,9 @@
+import { Role } from '@prisma/client';
+import { RolesGuard } from 'src/common/guards/roles.guard';
+import { Roles } from 'src/common/decorators/roles.decorator';
 import {
   Controller,
+  UseGuards,
   Get,
   Post,
   Body,
@@ -22,6 +26,7 @@ import { ApiBearerAuth, ApiConsumes, ApiBody } from '@nestjs/swagger';
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import { Public } from 'src/decorator/customize';
 import { PaginationDto } from '../../common/dto/pagination.dto';
+import { GetAllTestQueryDto } from './dto/get-all-test-query.dto';
 
 @Controller('test')
 @ApiBearerAuth()
@@ -119,8 +124,8 @@ export class TestController {
 
   @Get('get-all-test')
   @Public()
-  getAllTest(@Query() pagination: PaginationDto) {
-    return this.testService.findAll(pagination);
+  getAllTest(@Query() query: GetAllTestQueryDto) {
+    return this.testService.findAll(query);
   }
 
   @Get('get-detail-in-test/:idTest')
@@ -128,6 +133,8 @@ export class TestController {
     return this.testService.getTest(idTest);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN, Role.GIAOVIEN)
   @Get('get-answers-in-test/:idTest')
   getAnswerInTest(@Param('idTest') idTest: string) {
     return this.testService.getAnswerInTest(idTest);

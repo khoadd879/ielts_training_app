@@ -82,6 +82,9 @@ model User {
   // Grammar Tracking
   grammarProficiencies UserGrammarProficiency[]
   grammarViolations  UserGrammarViolation[]
+
+  // Cloze
+  clozeAttempts ClozeAttempt[]
 }
 
 model VerificationCode {
@@ -275,6 +278,9 @@ model UserTestResult {
   createdAt      DateTime   @default(now())
   updatedAt      DateTime   @updatedAt
 
+  writingDraft Json? @db.JsonB
+  gradingPerformanceTrackedAt DateTime?
+
   // Relations
   user                 User                     @relation(fields: [idUser], references: [idUser], onDelete: Cascade)
   test                 Test                     @relation(fields: [idTest], references: [idTest], onDelete: Cascade)
@@ -325,6 +331,9 @@ model UserWritingSubmission {
   submittedAt        DateTime      @default(now())
   gradedAt           DateTime? /// Set when AI worker returns result
 
+  gradingRevision        String?
+  gradingDispatchPending Boolean @default(false)
+
   // Relations
   user        User            @relation(fields: [idUser], references: [idUser], onDelete: Cascade)
   writingTask WritingTask     @relation(fields: [idWritingTask], references: [idWritingTask], onDelete: Cascade)
@@ -334,6 +343,7 @@ model UserWritingSubmission {
   idCreditTransaction String?
 
   @@index([idUser, aiGradingStatus, submittedAt])
+  @@index([gradingDispatchPending, submittedAt])
   @@index([aiGradingStatus]) // For worker polling
 }
 
@@ -356,6 +366,8 @@ model UserSpeakingSubmission {
   aiDetailedFeedback Json?         @db.JsonB /// { fc, lr, gra, pronunciation } with scores + comments
   submittedAt        DateTime      @default(now())
   gradedAt           DateTime? /// Set when AI worker returns result
+  gradingRevision    String?
+  gradingDispatchPending Boolean @default(false)
 
   // Relations
   user         User            @relation(fields: [idUser], references: [idUser], onDelete: Cascade)
@@ -366,6 +378,7 @@ model UserSpeakingSubmission {
   idCreditTransaction String?
 
   @@index([idUser, aiGradingStatus, submittedAt])
+  @@index([gradingDispatchPending, submittedAt])
   @@index([aiGradingStatus]) // For worker polling
 }
 
@@ -419,14 +432,17 @@ model VocabSeed {
   VocabType       VocabType
   tier            Int      @default(1)
   frequencyRank   Int?
+  isVerified      Boolean  @default(false)  // NEW — verified for cloze use
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
   userCopies        Vocabulary[]
   topicAssignments  TopicVocabSeed[]
+  clozeBlanks       ClozeBlank[]
 
   @@unique([word, VocabType])
   @@index([tier, frequencyRank])
+  @@index([isVerified])                            // NEW index
 }
 
 model VocabMastery {
@@ -448,6 +464,75 @@ model VocabMastery {
   @@index([nextReviewAt])
 }
 
+enum ClozeAuthor {
+  ADMIN
+  USER
+}
+
+model ClozePassage {
+  idClozePassage  String   @id @default(uuid())
+  idTopic         String?
+  title           String
+  passageText     String   @db.Text
+  difficulty      Int      @default(1)
+  isActive        Boolean  @default(true)
+  createdBy       ClozeAuthor @default(ADMIN)
+  imageUrl        String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  topic    Topic?          @relation(fields: [idTopic], references: [idTopic], onDelete: SetNull)
+  blanks   ClozeBlank[]
+  attempts ClozeAttempt[]
+
+  @@index([idTopic, isActive])
+}
+
+model ClozeBlank {
+  idClozeBlank   String  @id @default(uuid())
+  idClozePassage String
+  position       Int
+  idVocabSeed    String?
+  correctAnswer  String?
+
+  passage   ClozePassage       @relation(fields: [idClozePassage], references: [idClozePassage], onDelete: Cascade)
+  vocabSeed VocabSeed?         @relation(fields: [idVocabSeed], references: [idSeed], onDelete: SetNull)
+  results   ClozeBlankResult[]
+
+  @@unique([idClozePassage, position])
+  @@index([idVocabSeed])
+}
+
+model ClozeAttempt {
+  idClozeAttempt String    @id @default(uuid())
+  idUser         String
+  idClozePassage String
+  startedAt      DateTime  @default(now())
+  finishedAt     DateTime?
+  totalBlanks    Int
+  correctCount   Int       @default(0)
+
+  user    User              @relation(fields: [idUser], references: [idUser], onDelete: Cascade)
+  passage ClozePassage      @relation(fields: [idClozePassage], references: [idClozePassage], onDelete: Cascade)
+  results ClozeBlankResult[]
+
+  @@index([idUser, startedAt])
+}
+
+model ClozeBlankResult {
+  idClozeBlankResult String   @id @default(uuid())
+  idClozeAttempt    String
+  idClozeBlank      String
+  userAnswer        String
+  isCorrect         Boolean
+  answeredAt        DateTime @default(now())
+
+  attempt ClozeAttempt @relation(fields: [idClozeAttempt], references: [idClozeAttempt], onDelete: Cascade)
+  blank   ClozeBlank   @relation(fields: [idClozeBlank], references: [idClozeBlank], onDelete: Cascade)
+
+  @@unique([idClozeAttempt, idClozeBlank])
+}
+
 model Topic {
   idTopic    String   @id @default(uuid())
   nameTopic  String
@@ -460,6 +545,7 @@ model Topic {
   user        User?            @relation(fields: [idUser], references: [idUser], onDelete: Cascade)
   vocabulary  Vocabulary[]
   vocabSeeds  TopicVocabSeed[]
+  clozePassages ClozePassage[]
 
   @@unique([idUser, nameTopic])
   @@index([isDefault])
@@ -537,7 +623,7 @@ model GrammarExercise {
 model UserGrammarProficiency {
   idUser             String
   idGrammar          String
-  proficiency        String   // "unknown" | "weak" | "medium" | "strong"
+  proficiency        ProficiencyLevel @default(UNKNOWN)
   totalAttempts      Int      @default(0)
   correctCount       Int      @default(0)
   wrongCount         Int      @default(0)

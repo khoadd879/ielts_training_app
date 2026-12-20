@@ -9,19 +9,14 @@ import { VnpayUtils } from './payment.utils';
 const SECRET = 'TESTSECRET12345';
 
 function makeDb() {
+  const paymentTransaction = {
+    findUnique: jest.fn(),
+    update: jest.fn(),
+    updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+  };
   return {
-    paymentTransaction: {
-      findUnique: jest.fn(),
-      update: jest.fn(),
-      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
-    },
-    $transaction: jest.fn(async (fn: any) =>
-      fn({
-        paymentTransaction: {
-          update: jest.fn().mockResolvedValue({}),
-        },
-      }),
-    ),
+    paymentTransaction,
+    $transaction: jest.fn(async (fn) => fn({ paymentTransaction })),
   };
 }
 
@@ -125,27 +120,32 @@ describe('PaymentService', () => {
       expect(r.RspCode).toBe('01');
     });
 
-    it('returns 04 on amount mismatch (and does NOT provision)', async () => {
-      const { service, db, credits } = await buildService();
-      db.paymentTransaction.findUnique.mockResolvedValue({
-        idTransaction: 'p1',
-        amount: 100,
-        status: 'PENDING',
-        packageType: 'CREDIT',
-        idCreditPackage: 'pk1',
-        idUser: 'u1',
-      });
-      const r = await service.handleVnpayIpn(
-        signed({
-          vnp_TxnRef: 'X',
-          vnp_Amount: '99',
-          vnp_ResponseCode: '00',
-          vnp_TransactionStatus: '00',
-        }),
-      );
-      expect(r.RspCode).toBe('04');
-      expect(credits.creditFromPayment).not.toHaveBeenCalled();
-    });
+    it.each(['PENDING', 'SUCCESS'])(
+      'leaves a %s payment unchanged on amount mismatch',
+      async (status) => {
+        const { service, db, credits } = await buildService();
+        db.paymentTransaction.findUnique.mockResolvedValue({
+          idTransaction: 'p1',
+          amount: 100,
+          status,
+          packageType: 'CREDIT',
+          idCreditPackage: 'pk1',
+          idUser: 'u1',
+        });
+        const r = await service.handleVnpayIpn(
+          signed({
+            vnp_TxnRef: 'X',
+            vnp_Amount: '99',
+            vnp_ResponseCode: '00',
+            vnp_TransactionStatus: '00',
+          }),
+        );
+        expect(r.RspCode).toBe('04');
+        expect(credits.creditFromPayment).not.toHaveBeenCalled();
+        expect(db.paymentTransaction.update).not.toHaveBeenCalled();
+        expect(db.paymentTransaction.updateMany).not.toHaveBeenCalled();
+      },
+    );
 
     it('is idempotent — second SUCCESS callback returns 02', async () => {
       const { service, db, credits } = await buildService();
@@ -251,30 +251,51 @@ describe('PaymentService', () => {
       );
     });
 
-    it('returns 99 if provisioning throws inside the $transaction', async () => {
+    it('retries provisioning after a transient failure on a legacy claimed payment', async () => {
       const credits = {
         creditFromPayment: jest
           .fn()
-          .mockRejectedValue(new Error('balance vanished')),
+          .mockRejectedValueOnce(new Error('balance vanished'))
+          .mockResolvedValueOnce({ idTransaction: 'ct1' }),
       };
       const { service, db } = await buildService({ credits });
-      db.paymentTransaction.findUnique.mockResolvedValue({
+      const payment = {
         idTransaction: 'p1',
         amount: 100,
         status: 'PENDING',
         packageType: 'CREDIT',
         idCreditPackage: 'pk1',
         idUser: 'u1',
-      });
-      const r = await service.handleVnpayIpn(
-        signed({
-          vnp_TxnRef: 'X',
-          vnp_Amount: '10000',
-          vnp_ResponseCode: '00',
-          vnp_TransactionStatus: '00',
+        processedAt: new Date(),
+      };
+      db.paymentTransaction.findUnique.mockResolvedValue(payment);
+      db.paymentTransaction.updateMany.mockImplementation(
+        async ({ where }) => ({
+          count:
+            where.processedAt === null ||
+            db.$transaction.mock.calls.length === 0
+              ? 0
+              : 1,
         }),
       );
-      expect(r.RspCode).toBe('99');
+      const query = signed({
+        vnp_TxnRef: 'X',
+        vnp_Amount: '10000',
+        vnp_ResponseCode: '00',
+        vnp_TransactionStatus: '00',
+      });
+
+      expect((await service.handleVnpayIpn(query)).RspCode).toBe('99');
+      expect(db.paymentTransaction.update).not.toHaveBeenCalled();
+      expect((await service.handleVnpayIpn(query)).RspCode).toBe('00');
+      expect(db.paymentTransaction.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: 'SUCCESS',
+            idCreditTransaction: 'ct1',
+          }),
+        }),
+      );
     });
 
     it('atomic claim — second concurrent IPN returns RspCode 02', async () => {
@@ -321,14 +342,13 @@ describe('PaymentService', () => {
           where: expect.objectContaining({
             idTransaction: 'p1',
             status: 'PENDING',
-            processedAt: null,
           }),
           data: { processedAt: expect.any(Date) },
         }),
       );
-      expect(db.paymentTransaction.updateMany.mock.calls[0][0].data).not.toHaveProperty(
-        'status',
-      );
+      expect(
+        db.paymentTransaction.updateMany.mock.calls[0][0].data,
+      ).not.toHaveProperty('status');
     });
   });
 
@@ -343,30 +363,51 @@ describe('PaymentService', () => {
       expect(r.message).toBe('Invalid signature');
     });
 
-    it('returns success on responseCode 00', async () => {
-      const { service } = await buildService();
-      const r = await service.handleVnpayReturn(
+    it('reports a signed success callback as pending until the grant is persisted', async () => {
+      const { service, db } = await buildService();
+      db.paymentTransaction.findUnique.mockResolvedValue({
+        status: 'PENDING',
+        amount: 100,
+        packageType: 'CREDIT',
+      });
+      const result = await service.handleVnpayReturn(
         signed({
           vnp_TxnRef: 'X',
           vnp_Amount: '10000',
           vnp_ResponseCode: '00',
+          vnp_TransactionStatus: '00',
         }),
       );
-      expect(r.success).toBe(true);
-      expect(r.amount).toBe(100);
+      expect(result).toMatchObject({
+        success: false,
+        status: 'PENDING',
+        amount: 100,
+      });
     });
 
-    it('returns failure with mapped message on responseCode 24 (cancel)', async () => {
-      const { service } = await buildService();
-      const r = await service.handleVnpayReturn(
-        signed({
-          vnp_TxnRef: 'X',
-          vnp_Amount: '10000',
-          vnp_ResponseCode: '24',
-        }),
-      );
-      expect(r.success).toBe(false);
-      expect(r.message).toMatch(/huy/i);
-    });
+    it.each(['SUCCESS', 'FAILED'])(
+      'shows the persisted %s state',
+      async (status) => {
+        const { service, db } = await buildService();
+        db.paymentTransaction.findUnique.mockResolvedValue({
+          status,
+          amount: 100,
+          errorMessage: 'Khach hang huy',
+        });
+        const result = await service.handleVnpayReturn(
+          signed({
+            vnp_TxnRef: 'X',
+            vnp_Amount: '10000',
+            vnp_ResponseCode: '00',
+            vnp_TransactionStatus: '00',
+          }),
+        );
+        expect(result).toMatchObject({
+          success: status === 'SUCCESS',
+          status,
+          amount: 100,
+        });
+      },
+    );
   });
 });

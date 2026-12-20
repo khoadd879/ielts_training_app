@@ -6,7 +6,8 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "ts-node src/index.ts",
-    "watch": "tsc --watch"
+    "watch": "tsc --watch",
+    "test": "for f in src/**/*.spec.ts; do npx ts-node --transpile-only \"$f\" || exit 1; done"
   },
   "dependencies": {
     "@ai-workers/shared": "file:../shared",

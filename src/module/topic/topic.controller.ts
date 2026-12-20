@@ -53,4 +53,22 @@ export class TopicController {
   getVocabulariesInTopic(@Param('idTopic') idTopic: string) {
     return this.topicService.getVocabulariesInTopic(idTopic);
   }
+
+  // List topics available for a user to practice: default topics (idUser=null)
+  // + their own user-owned topics. Used by /vocab-daily + /grammar-practice
+  // topic-picker screen.
+  @Get('practice-list/:idUser')
+  async getPracticeList(@Param('idUser') idUser: string) {
+    return this.topicService.getPracticeList(idUser);
+  }
+
+  // List VocabSeed IDs assigned to a topic via TopicVocabSeed. Practice screen
+  // uses this for Flashcard / MCQ / Fill tabs.
+  @Get(':idTopic/seeds/:idUser')
+  async getSeedsForUser(
+    @Param('idTopic') idTopic: string,
+    @Param('idUser') idUser: string,
+  ) {
+    return this.topicService.getSeedsForUser(idTopic, idUser);
+  }
 }

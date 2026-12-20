@@ -4,6 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { ProficiencyLevel } from '@prisma/client';
 import { CreateGrammarCategoryDto } from './dto/create-grammar-category.dto';
 import { UpdateGrammarCategoryDto } from './dto/update-grammar-category.dto';
 import { DatabaseService } from 'src/database/database.service';
@@ -63,12 +64,50 @@ export class GrammarCategoriesService {
         _count: {
           select: { grammars: true },
         },
+        grammars: {
+          select: { idGrammar: true },
+        },
       },
+    });
+
+    const allGrammarIds = Array.from(
+      new Set(
+        categories.flatMap((c) => c.grammars.map((item) => item.idGrammar)),
+      ),
+    );
+
+    const completedSet = new Set<string>();
+    if (allGrammarIds.length > 0) {
+      const completedRows =
+        await this.databaseService.userGrammarProficiency.findMany({
+          where: {
+            idUser,
+            idGrammar: { in: allGrammarIds },
+            proficiency: {
+              in: [ProficiencyLevel.STRONG, ProficiencyLevel.MASTERED],
+            },
+          },
+          select: { idGrammar: true },
+        });
+      for (const row of completedRows) {
+        completedSet.add(row.idGrammar);
+      }
+    }
+
+    const data = categories.map((category) => {
+      const completedCount = category.grammars.reduce(
+        (acc, item) => acc + (completedSet.has(item.idGrammar) ? 1 : 0),
+        0,
+      );
+      return {
+        ...category,
+        completedCount,
+      };
     });
 
     return {
       message: 'Grammar categories retrieved successfully',
-      data: categories,
+      data,
       status: 200,
     };
   }

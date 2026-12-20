@@ -1,4 +1,5 @@
-import { Injectable } from '@nestjs/common';
+import { ConflictException, Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { DatabaseService } from 'src/database/database.service';
 
 type SkillType = 'READING' | 'LISTENING' | 'WRITING' | 'SPEAKING';
@@ -112,41 +113,34 @@ export class QuestionTypePerformanceService {
     }
   }
 
-  /**
-   * Public HTTP entry for ai-grading-worker. Polls until all submissions for
-   * the testResult reach a terminal grading state, then runs tracking.
-   * Avoids duplicate calls within 10s.
-   */
   async trackFromWorker(idUser: string, idTestResult: string, skillType: SkillType) {
     if (skillType !== 'WRITING' && skillType !== 'SPEAKING') {
-      // Reading/Listening are tracked synchronously in submitReadingListeningTest;
-      // workers should not call for those.
       return { skipped: true, reason: 'sync path' };
     }
 
-    const deadline = Date.now() + 60_000; // 60s max wait
-    while (Date.now() < deadline) {
-      const ready = await this.allSubmissionsGraded(idTestResult, skillType);
-      if (ready) break;
-      await new Promise((r) => setTimeout(r, 2000));
-    }
-    await this.trackQuestionTypePerformance(idUser, idTestResult, skillType);
-    return { ok: true };
-  }
-
-  private async allSubmissionsGraded(idTestResult: string, skillType: 'WRITING' | 'SPEAKING'): Promise<boolean> {
-    if (skillType === 'WRITING') {
-      const pending = await this.db.userWritingSubmission.count({
-        where: { idTestResult, aiGradingStatus: { in: ['PENDING', 'GRADING'] } },
+    return this.db.$transaction(async (tx) => {
+      const claim = await tx.userTestResult.updateMany({
+        where: {
+          idUser,
+          idTestResult,
+          status: 'FINISHED',
+          test: { testType: skillType },
+          gradingPerformanceTrackedAt: null,
+        },
+        data: { gradingPerformanceTrackedAt: new Date() },
       });
-      const total = await this.db.userWritingSubmission.count({ where: { idTestResult } });
-      return total > 0 && pending === 0;
-    }
-    const pending = await this.db.userSpeakingSubmission.count({
-      where: { idTestResult, aiGradingStatus: { in: ['PENDING', 'GRADING'] } },
+      if (!claim.count) return { skipped: true };
+
+      const where = { idTestResult, aiGradingStatus: { in: ['PENDING', 'GRADING'] as Prisma.EnumGradingStatusFilter['in'] } };
+      const pending = skillType === 'WRITING'
+        ? await tx.userWritingSubmission.count({ where })
+        : await tx.userSpeakingSubmission.count({ where });
+      if (pending) throw new ConflictException('Grading is in progress');
+
+      if (skillType === 'WRITING') await this.trackWriting(idUser, idTestResult, tx);
+      else await this.trackSpeaking(idUser, idTestResult, tx);
+      return { ok: true };
     });
-    const total = await this.db.userSpeakingSubmission.count({ where: { idTestResult } });
-    return total > 0 && pending === 0;
   }
 
   /** Group userAnswer rows by answerType, upsert QuestionTypePerformance. */
@@ -215,17 +209,35 @@ export class QuestionTypePerformanceService {
     );
   }
 
-  /** Group UserWritingSubmission by WritingTask.taskType (TASK1/TASK2), upsert. */
-  private async trackWriting(userId: string, testResultId: string) {
-    const submissions = await this.db.userWritingSubmission.findMany({
+  /** Group UserWritingSubmission by WritingTask.taskType (TASK1/TASK2), upsert cumulative average. */
+  private async trackWriting(userId: string, testResultId: string, db: Prisma.TransactionClient = this.db) {
+    const submissions = await db.userWritingSubmission.findMany({
       where: { idTestResult: testResultId, idUser: userId, aiGradingStatus: 'COMPLETED' },
       include: { writingTask: { select: { taskType: true } } },
     });
 
-    const grouped = new Map<string, { totalScore: number; count: number }>();
+    const touchedTypes = new Set<string>();
     for (const sub of submissions) {
       if (sub.aiOverallScore == null) continue;
-      const key = sub.writingTask.taskType; // 'TASK1' | 'TASK2'
+      touchedTypes.add(sub.writingTask.taskType); // 'TASK1' | 'TASK2'
+    }
+    if (touchedTypes.size === 0) return;
+
+    // Recompute cumulative average across all completed writing submissions for touched taskTypes
+    const allCompleted = await db.userWritingSubmission.findMany({
+      where: {
+        idUser: userId,
+        aiGradingStatus: 'COMPLETED',
+        aiOverallScore: { not: null },
+        writingTask: { taskType: { in: Array.from(touchedTypes) as any } },
+      },
+      include: { writingTask: { select: { taskType: true } } },
+    });
+
+    const grouped = new Map<string, { totalScore: number; count: number }>();
+    for (const sub of allCompleted) {
+      if (sub.aiOverallScore == null) continue;
+      const key = sub.writingTask.taskType;
       const cur = grouped.get(key) ?? { totalScore: 0, count: 0 };
       cur.totalScore += sub.aiOverallScore;
       cur.count += 1;
@@ -235,20 +247,14 @@ export class QuestionTypePerformanceService {
     for (const [taskType, agg] of grouped.entries()) {
       const avgScore = agg.count > 0 ? agg.totalScore / agg.count : 0;
       const errRate = normalizeErrorRate(avgScore, 'WRITING');
-      const existing = await this.db.questionTypePerformance.findUnique({
-        where: {
-          idUser_skillType_questionType: { idUser: userId, skillType: 'WRITING', questionType: taskType },
-        },
-      });
-      const newTotalAttempts = (existing?.totalAttempts ?? 0) + agg.count;
-      const newCorrectCount = Math.round((1 - errRate) * newTotalAttempts); // synthetic "correct" from error rate
-      await this.db.questionTypePerformance.upsert({
+      const weightedCorrect = Math.round((1 - errRate) * agg.count);
+      await db.questionTypePerformance.upsert({
         where: {
           idUser_skillType_questionType: { idUser: userId, skillType: 'WRITING', questionType: taskType },
         },
         update: {
-          totalAttempts: { increment: agg.count },
-          correctCount: { increment: Math.round((1 - errRate) * agg.count) },
+          totalAttempts: agg.count,
+          correctCount: weightedCorrect,
           errorRate: errRate,
           lastAttemptAt: new Date(),
         },
@@ -257,7 +263,7 @@ export class QuestionTypePerformanceService {
           skillType: 'WRITING',
           questionType: taskType,
           totalAttempts: agg.count,
-          correctCount: Math.round((1 - errRate) * agg.count),
+          correctCount: weightedCorrect,
           errorRate: errRate,
           lastAttemptAt: new Date(),
         },
@@ -265,17 +271,35 @@ export class QuestionTypePerformanceService {
     }
   }
 
-  /** Group UserSpeakingSubmission by SpeakingTask.part (PART1/PART2/PART3). */
-  private async trackSpeaking(userId: string, testResultId: string) {
-    const submissions = await this.db.userSpeakingSubmission.findMany({
+  /** Group UserSpeakingSubmission by SpeakingTask.part (PART1/PART2/PART3), upsert cumulative average. */
+  private async trackSpeaking(userId: string, testResultId: string, db: Prisma.TransactionClient = this.db) {
+    const submissions = await db.userSpeakingSubmission.findMany({
       where: { idTestResult: testResultId, idUser: userId, aiGradingStatus: 'COMPLETED' },
       include: { speakingTask: { select: { part: true } } },
     });
 
-    const grouped = new Map<string, { totalScore: number; count: number }>();
+    const touchedParts = new Set<string>();
     for (const sub of submissions) {
       if (sub.aiOverallScore == null) continue;
-      const key = sub.speakingTask.part; // 'PART1' | 'PART2' | 'PART3'
+      touchedParts.add(sub.speakingTask.part); // 'PART1' | 'PART2' | 'PART3'
+    }
+    if (touchedParts.size === 0) return;
+
+    // Recompute cumulative average across all completed speaking submissions for touched parts
+    const allCompleted = await db.userSpeakingSubmission.findMany({
+      where: {
+        idUser: userId,
+        aiGradingStatus: 'COMPLETED',
+        aiOverallScore: { not: null },
+        speakingTask: { part: { in: Array.from(touchedParts) as any } },
+      },
+      include: { speakingTask: { select: { part: true } } },
+    });
+
+    const grouped = new Map<string, { totalScore: number; count: number }>();
+    for (const sub of allCompleted) {
+      if (sub.aiOverallScore == null) continue;
+      const key = sub.speakingTask.part;
       const cur = grouped.get(key) ?? { totalScore: 0, count: 0 };
       cur.totalScore += sub.aiOverallScore;
       cur.count += 1;
@@ -285,13 +309,14 @@ export class QuestionTypePerformanceService {
     for (const [part, agg] of grouped.entries()) {
       const avgScore = agg.count > 0 ? agg.totalScore / agg.count : 0;
       const errRate = normalizeErrorRate(avgScore, 'SPEAKING');
-      await this.db.questionTypePerformance.upsert({
+      const weightedCorrect = Math.round((1 - errRate) * agg.count);
+      await db.questionTypePerformance.upsert({
         where: {
           idUser_skillType_questionType: { idUser: userId, skillType: 'SPEAKING', questionType: part },
         },
         update: {
-          totalAttempts: { increment: agg.count },
-          correctCount: { increment: Math.round((1 - errRate) * agg.count) },
+          totalAttempts: agg.count,
+          correctCount: weightedCorrect,
           errorRate: errRate,
           lastAttemptAt: new Date(),
         },
@@ -300,7 +325,7 @@ export class QuestionTypePerformanceService {
           skillType: 'SPEAKING',
           questionType: part,
           totalAttempts: agg.count,
-          correctCount: Math.round((1 - errRate) * agg.count),
+          correctCount: weightedCorrect,
           errorRate: errRate,
           lastAttemptAt: new Date(),
         },
@@ -334,13 +359,17 @@ export class QuestionTypePerformanceService {
       orderBy: [{ skillType: 'asc' }, { questionType: 'asc' }],
     });
 
-    const grouped = {
-      READING: [] as any[],
-      LISTENING: [] as any[],
+    const grouped: Record<SkillType, any[]> = {
+      READING: [],
+      LISTENING: [],
+      WRITING: [],
+      SPEAKING: [],
     };
 
     for (const p of performances) {
-      grouped[p.skillType as 'READING' | 'LISTENING'].push({
+      const bucket = grouped[p.skillType as SkillType];
+      if (!bucket) continue;
+      bucket.push({
         questionType: p.questionType,
         totalAttempts: p.totalAttempts,
         correctCount: p.correctCount,

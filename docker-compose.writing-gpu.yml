@@ -1,0 +1,5 @@
+services:
+  writing-model:
+    gpus: all
+    environment:
+      WRITING_MODEL_DEVICE: cuda

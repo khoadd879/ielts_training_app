@@ -133,6 +133,8 @@ export class TeacherReviewService {
           select: {
             idUser: true,
             nameUser: true,
+            email: true,
+            avatar: true,
           },
         },
       },
@@ -199,6 +201,7 @@ export class TeacherReviewService {
           select: {
             idUser: true,
             nameUser: true,
+            email: true,
             avatar: true,
           },
         },
@@ -219,7 +222,10 @@ export class TeacherReviewService {
       testTitle: ticket.testResult.test.title,
       testType: ticket.testResult.test.testType,
       teacherId: ticket.teacher?.idUser,
-      teacherName: ticket.teacher?.nameUser,
+      teacherName:
+        ticket.teacher?.nameUser?.trim() || ticket.teacher?.email || null,
+      teacherEmail: ticket.teacher?.email || null,
+      teacher: ticket.teacher,
       commissionAmount: ticket.commissionAmount,
     }));
 
@@ -268,6 +274,14 @@ export class TeacherReviewService {
               },
               writingSubmissions: true,
               speakingSubmissions: true,
+            },
+          },
+          teacher: {
+            select: {
+              idUser: true,
+              nameUser: true,
+              email: true,
+              avatar: true,
             },
           },
         },
@@ -414,16 +428,28 @@ export class TeacherReviewService {
       );
     }
 
+    const hasFeedback = Object.values(dto.feedback).some(
+      (value) => typeof value === 'string' && value.trim().length > 0,
+    );
+    if (!hasFeedback) {
+      throw new BadRequestException('Enter at least one feedback comment');
+    }
+
     // Get commission from SystemConfig
     const commissionConfig = await this.systemConfigService.getCommission();
     const commission =
       commissionConfig[ticket.type.toLowerCase() as 'writing' | 'speaking'] ||
       0;
 
-    // Update ticket with teacher score and commission
-    const updatedTicket = await this.databaseService.teacherReviewTicket.update(
-      {
-        where: { idTicket },
+    const [updatedTicket] =
+      await this.databaseService.teacherReviewTicket.updateManyAndReturn({
+        where: {
+          idTicket,
+          idTeacher,
+          status: {
+            in: [TeacherReviewStatus.CLAIMED, TeacherReviewStatus.IN_PROGRESS],
+          },
+        },
         data: {
           status: TeacherReviewStatus.COMPLETED,
           teacherBandScore: dto.bandScore,
@@ -431,8 +457,12 @@ export class TeacherReviewService {
           submittedAt: new Date(),
           commissionAmount: commission,
         },
-      },
-    );
+      });
+    if (!updatedTicket) {
+      throw new BadRequestException(
+        'Ticket is no longer available for scoring',
+      );
+    }
 
     return {
       message: 'Score submitted successfully',
@@ -478,6 +508,7 @@ export class TeacherReviewService {
           select: {
             idUser: true,
             nameUser: true,
+            email: true,
             avatar: true,
           },
         },
@@ -564,6 +595,14 @@ export class TeacherReviewService {
               },
             },
           },
+          teacher: {
+            select: {
+              idUser: true,
+              nameUser: true,
+              email: true,
+              avatar: true,
+            },
+          },
         },
       }),
       this.databaseService.teacherReviewTicket.count({
@@ -586,35 +625,195 @@ export class TeacherReviewService {
   }
 
   /**
-   * Get teacher's earnings summary
+   * Format a Date into Vietnam (UTC+7) YYYY-MM month key.
    */
-  async getTeacherEarnings(idTeacher: string) {
+  private toVietnamMonthKey(dateInput: Date | string | null | undefined): string {
+    const raw = dateInput ? new Date(dateInput) : new Date();
+    const valid = Number.isNaN(raw.getTime()) ? new Date() : raw;
+    const vn = new Date(valid.getTime() + 7 * 60 * 60 * 1000);
+    const y = vn.getUTCFullYear();
+    const m = String(vn.getUTCMonth() + 1).padStart(2, '0');
+    return `${y}-${m}`;
+  }
+
+  /**
+   * Build the last N Vietnam calendar months ending at `now`, oldest first.
+   */
+  private buildRecentMonthKeys(count = 6, now = new Date()): string[] {
+    const vn = new Date(now.getTime() + 7 * 60 * 60 * 1000);
+    const year = vn.getUTCFullYear();
+    const monthIndex = vn.getUTCMonth(); // 0-based
+    const keys: string[] = [];
+    for (let offset = count - 1; offset >= 0; offset -= 1) {
+      const d = new Date(Date.UTC(year, monthIndex - offset, 1));
+      const y = d.getUTCFullYear();
+      const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+      keys.push(`${y}-${m}`);
+    }
+    return keys;
+  }
+
+  /**
+   * Get teacher's lifetime & monthly earnings analytics
+   */
+  async getTeacherEarnings(idTeacher: string, month?: string) {
     await this.assertTeacherOrAdmin(idTeacher);
 
-    const completedTickets =
-      await this.databaseService.teacherReviewTicket.findMany({
+    const [commissionRaw, completedTickets] = await Promise.all([
+      typeof this.systemConfigService?.getCommission === 'function'
+        ? this.systemConfigService.getCommission().catch(() => null)
+        : Promise.resolve(null),
+      this.databaseService.teacherReviewTicket.findMany({
         where: {
           idTeacher,
           status: TeacherReviewStatus.COMPLETED,
         },
+        orderBy: { submittedAt: 'desc' },
         select: {
+          idTicket: true,
           commissionAmount: true,
           submittedAt: true,
+          updatedAt: true,
+          createdAt: true,
           type: true,
+          aiBandScore: true,
+          teacherBandScore: true,
+          testResult: {
+            select: {
+              test: { select: { title: true } },
+              user: { select: { nameUser: true } },
+            },
+          },
         },
-      });
+      }),
+    ]);
 
-    const totalEarnings = completedTickets.reduce(
-      (sum, ticket) => sum + (ticket.commissionAmount || 0),
-      0,
+    const commissionRates = {
+      writing: Number(commissionRaw?.writing ?? 50000),
+      speaking: Number(commissionRaw?.speaking ?? 40000),
+    };
+
+    const currentMonthKey = this.toVietnamMonthKey(new Date());
+    const selectedMonth =
+      typeof month === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(month.trim())
+        ? month.trim()
+        : currentMonthKey;
+
+    const resolveAmount = (ticket: {
+      commissionAmount?: number | null;
+      type: ReviewType;
+    }) => {
+      if (
+        typeof ticket.commissionAmount === 'number' &&
+        Number.isFinite(ticket.commissionAmount)
+      ) {
+        return ticket.commissionAmount;
+      }
+      return ticket.type === ReviewType.WRITING
+        ? commissionRates.writing
+        : commissionRates.speaking;
+    };
+
+    type MonthBucket = {
+      month: string;
+      earnings: number;
+      completedCount: number;
+      writingCount: number;
+      speakingCount: number;
+      writingEarnings: number;
+      speakingEarnings: number;
+    };
+
+    const emptyBucket = (m: string): MonthBucket => ({
+      month: m,
+      earnings: 0,
+      completedCount: 0,
+      writingCount: 0,
+      speakingCount: 0,
+      writingEarnings: 0,
+      speakingEarnings: 0,
+    });
+
+    const buckets = new Map<string, MonthBucket>();
+    const recent6Keys = this.buildRecentMonthKeys(6);
+    for (const key of recent6Keys) buckets.set(key, emptyBucket(key));
+    if (!buckets.has(selectedMonth)) buckets.set(selectedMonth, emptyBucket(selectedMonth));
+
+    let totalEarnings = 0;
+    let writingCount = 0;
+    let speakingCount = 0;
+    let writingEarnings = 0;
+    let speakingEarnings = 0;
+
+    const monthTickets: Array<{
+      idTicket: string;
+      type: ReviewType;
+      studentName: string;
+      testTitle: string;
+      aiBandScore: number | null;
+      teacherBandScore: number | null;
+      commissionAmount: number;
+      submittedAt: Date | null;
+    }> = [];
+
+    for (const ticket of completedTickets) {
+      const amount = resolveAmount(ticket);
+      const isWriting = ticket.type === ReviewType.WRITING;
+      const monthKey = this.toVietnamMonthKey(
+        ticket.submittedAt ?? ticket.updatedAt ?? ticket.createdAt,
+      );
+
+      totalEarnings += amount;
+      if (isWriting) {
+        writingCount += 1;
+        writingEarnings += amount;
+      } else {
+        speakingCount += 1;
+        speakingEarnings += amount;
+      }
+
+      const bucket = buckets.get(monthKey) ?? emptyBucket(monthKey);
+      bucket.earnings += amount;
+      bucket.completedCount += 1;
+      if (isWriting) {
+        bucket.writingCount += 1;
+        bucket.writingEarnings += amount;
+      } else {
+        bucket.speakingCount += 1;
+        bucket.speakingEarnings += amount;
+      }
+      buckets.set(monthKey, bucket);
+
+      if (monthKey === selectedMonth) {
+        monthTickets.push({
+          idTicket: ticket.idTicket,
+          type: ticket.type,
+          studentName: ticket.testResult?.user?.nameUser || 'Học viên',
+          testTitle: ticket.testResult?.test?.title || 'Đề thi IELTS',
+          aiBandScore: ticket.aiBandScore ?? null,
+          teacherBandScore: ticket.teacherBandScore ?? null,
+          commissionAmount: amount,
+          submittedAt: ticket.submittedAt ?? ticket.updatedAt ?? null,
+        });
+      }
+    }
+
+    const monthlyTrend = recent6Keys.map((key) => {
+      const b = buckets.get(key) ?? emptyBucket(key);
+      const [y, m] = key.split('-');
+      return {
+        ...b,
+        label: `T${Number(m)}`,
+        fullLabel: `Tháng ${Number(m)}/${y}`,
+      };
+    });
+
+    const availableMonths = Array.from(buckets.keys()).sort((a, b) =>
+      b.localeCompare(a),
     );
 
-    const writingCount = completedTickets.filter(
-      (t) => t.type === ReviewType.WRITING,
-    ).length;
-    const speakingCount = completedTickets.filter(
-      (t) => t.type === ReviewType.SPEAKING,
-    ).length;
+    const selectedMonthStats =
+      buckets.get(selectedMonth) ?? emptyBucket(selectedMonth);
 
     return {
       message: 'Earnings retrieved successfully',
@@ -623,7 +822,21 @@ export class TeacherReviewService {
         completedCount: completedTickets.length,
         writingCount,
         speakingCount,
-        recentEarnings: completedTickets.slice(0, 10),
+        writingEarnings,
+        speakingEarnings,
+        commissionRates,
+        selectedMonth,
+        currentMonth: currentMonthKey,
+        selectedMonthStats,
+        monthlyTrend,
+        availableMonths,
+        monthTickets,
+        recentEarnings: completedTickets.slice(0, 10).map((t) => ({
+          idTicket: t.idTicket,
+          commissionAmount: resolveAmount(t),
+          submittedAt: t.submittedAt,
+          type: t.type,
+        })),
       },
       status: 200,
     };
@@ -650,10 +863,48 @@ export class TeacherReviewService {
           idTicket: true,
           status: true,
           createdAt: true,
-          teacher: { select: { nameUser: true, idUser: true } },
+          teacher: { select: { nameUser: true, email: true, idUser: true } },
         },
       });
     return existingTicket;
+  }
+
+  /**
+   * Returns the latest non-cancelled ticket (including COMPLETED with full
+   * teacherBandScore & teacherFeedback) so `/test/review/:id` displays the
+   * teacher's score and comments directly on the result screen.
+   */
+  async getLatestTicketForStudent(idTestResult: string, idUser: string) {
+    return this.databaseService.teacherReviewTicket.findFirst({
+      where: {
+        idTestResult,
+        idUser,
+        status: {
+          in: [
+            TeacherReviewStatus.PENDING,
+            TeacherReviewStatus.CLAIMED,
+            TeacherReviewStatus.IN_PROGRESS,
+            TeacherReviewStatus.COMPLETED,
+          ],
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        idTicket: true,
+        idTestResult: true,
+        type: true,
+        status: true,
+        aiBandScore: true,
+        teacherBandScore: true,
+        teacherFeedback: true,
+        createdAt: true,
+        submittedAt: true,
+        updatedAt: true,
+        teacher: {
+          select: { nameUser: true, email: true, idUser: true, avatar: true },
+        },
+      },
+    });
   }
 
   /**
@@ -683,7 +934,9 @@ export class TeacherReviewService {
               test: { select: { idTest: true, title: true, testType: true } },
             },
           },
-          teacher: { select: { idUser: true, nameUser: true, avatar: true } },
+          teacher: {
+            select: { idUser: true, nameUser: true, email: true, avatar: true },
+          },
         },
       }),
       this.databaseService.teacherReviewTicket.count({ where }),
@@ -774,7 +1027,9 @@ export class TeacherReviewService {
               user: { select: { idUser: true, nameUser: true, avatar: true } },
             },
           },
-          teacher: { select: { idUser: true, nameUser: true, avatar: true } },
+          teacher: {
+            select: { idUser: true, nameUser: true, email: true, avatar: true },
+          },
         },
       }),
       this.databaseService.teacherReviewTicket.count({ where }),
