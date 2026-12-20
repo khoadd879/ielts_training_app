@@ -8,6 +8,7 @@ import {
   Param,
   Request,
   UseGuards,
+  Logger,
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth } from '@nestjs/swagger';
 import { JwtAuthGuard } from 'src/auth/passport/jwt-auth.guard';
@@ -19,6 +20,8 @@ import { UpdatePreferenceDto } from './dto/update-preference.dto';
 @ApiTags('Study Planner')
 @Controller('study-planner')
 export class StudyPlannerController {
+  private readonly logger = new Logger(StudyPlannerController.name);
+
   constructor(private readonly studyPlannerService: StudyPlannerService) {}
 
   @UseGuards(JwtAuthGuard)
@@ -40,18 +43,18 @@ export class StudyPlannerController {
   ): Promise<any> {
     const idUser = req.user.userId;
     try {
-      console.log(
-        '[StudyPlanner] getUserPlan called with:',
-        idUser,
-        'historyMonths:',
-        historyMonths,
+      this.logger.debug(
+        `getUserPlan called for user=${idUser} historyMonths=${historyMonths ?? 6}`,
       );
       return await this.studyPlannerService.getUserStudyPlan(
         idUser,
         historyMonths,
       );
     } catch (error) {
-      console.error('[StudyPlanner] getUserPlan error:', error);
+      this.logger.error(
+        `getUserPlan error for user=${idUser}`,
+        error instanceof Error ? error.stack : String(error),
+      );
       throw error;
     }
   }
