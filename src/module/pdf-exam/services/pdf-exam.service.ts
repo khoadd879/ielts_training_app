@@ -10,6 +10,7 @@ import { ConfigService } from '@nestjs/config';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import type { Cache } from '@nestjs/cache-manager';
 import { Prisma, QuestionType } from '@prisma/client';
+import { GoogleGenAI } from '@google/genai';
 import { v4 as uuidv4 } from 'uuid';
 import { CloudinaryService } from '../../../cloudinary/cloudinary.service';
 import { DatabaseService } from '../../../database/database.service';
@@ -88,8 +89,16 @@ export class PdfExamService {
   private readonly logger = new Logger(PdfExamService.name);
   private readonly groqApiUrl =
     'https://api.groq.com/openai/v1/chat/completions';
-  private readonly groqModel = 'groq/compound';
+  private readonly defaultGroqModel = 'openai/gpt-oss-120b';
   private readonly maxVerificationSourceChars = 50000;
+
+  private getGroqModel(): string {
+    return (
+      this.configService?.get<string>('GROQ_PDF_MODEL')?.trim() ||
+      this.configService?.get<string>('GROQ_MODEL')?.trim() ||
+      this.defaultGroqModel
+    );
+  }
 
   // Circuit breaker state
   private groqFailureCount = 0;
@@ -157,11 +166,76 @@ export class PdfExamService {
       };
       this.sessions.set(idSession, session);
 
-      // Try Docling first for better parsing, fall back to pdfjs-dist
+      // Primary engine: Direct Gemini Multimodal PDF → Structured JSON (handles
+      // text PDFs, scanned PDFs, and hybrid PDFs with embedded table/flowchart images).
+      const directGemini = await this.extractExamDirectlyWithGemini(
+        file.buffer,
+        dto.testType,
+        correlationId,
+      );
+
+      if (
+        directGemini &&
+        this.hasUsableExtractedContent(directGemini.data, dto.testType)
+      ) {
+        const finalData: ExtractedRawDataDto = {
+          ...directGemini.data,
+          ...(dto.title ? { title: dto.title } : {}),
+          ...(dto.level ? { level: dto.level } : {}),
+        };
+        const { totalQuestions, missingAnswers } =
+          this.summarizeQuestionAnswers(finalData, dto.testType);
+        const warnings = [...directGemini.warnings];
+        if (
+          !directGemini.hasAnswerKeyInPdf &&
+          dto.testType === TestType.READING &&
+          totalQuestions > 0 &&
+          missingAnswers < totalQuestions
+        ) {
+          warnings.push(
+            'File PDF không có trang đáp án — AI đã tự giải gợi ý đáp án từ bài đọc, giáo viên vui lòng soát lại trước khi lưu.',
+          );
+        }
+        if (missingAnswers > 0) {
+          warnings.push(
+            `Còn ${missingAnswers}/${totalQuestions} câu chưa có đáp án — giáo viên có thể bổ sung trực tiếp trước khi lưu.`,
+          );
+        }
+
+        const answerRatio =
+          totalQuestions > 0
+            ? (totalQuestions - missingAnswers) / totalQuestions
+            : 1;
+        session.rawData = finalData;
+        session.verifiedData = finalData;
+        session.confidence = Number(
+          Math.min(0.96, Math.max(0.75, 0.8 + answerRatio * 0.15)).toFixed(2),
+        );
+        session.warnings = warnings;
+        session.status = 'READY_FOR_REVIEW';
+        session.updatedAt = new Date();
+        this.sessions.set(idSession, session);
+
+        this.logger.log(
+          `[${correlationId}] Direct Gemini extraction complete (${directGemini.model}), questions=${totalQuestions}, missingAnswers=${missingAnswers}, confidence=${session.confidence}`,
+        );
+
+        return {
+          idSession,
+          rawData: finalData,
+          status: session.status,
+          confidence: session.confidence,
+          warnings: session.warnings,
+          rawPdfUrl,
+          createdAt: session.createdAt.toISOString(),
+        };
+      }
+
+      // Fallback pipeline: Docling / pdfjs-dist -> StructureAnalyzer -> Groq
       let parsedData;
-      this.logger.log(`[${correlationId}] Parsing PDF`);
+      this.logger.log(`[${correlationId}] Parsing PDF (fallback pipeline)`);
       try {
-        if (this.doclingService.isDoclingAvailable()) {
+        if (await this.doclingService.ensureDoclingAvailable()) {
           this.logger.log(`[${correlationId}] Using Docling for PDF parsing`);
           const doclingResult = await this.doclingService.convertPdf(
             file.buffer,
@@ -194,6 +268,17 @@ export class PdfExamService {
         );
       }
 
+      if (this.shouldUseGeminiOcrFallback(parsedData)) {
+        const geminiParsed = await this.ocrPdfWithGemini(
+          file.buffer,
+          dto.testType,
+          correlationId,
+        );
+        if (geminiParsed) {
+          parsedData = geminiParsed;
+        }
+      }
+
       // Override title if provided
       if (dto.title) {
         parsedData.title = dto.title;
@@ -223,14 +308,18 @@ export class PdfExamService {
       });
 
       // Update session
+      const finalData = aiRefinement.verifiedData || analysisResult.data;
+      const hasContent = this.hasUsableExtractedContent(
+        finalData,
+        dto.testType,
+      );
       session.rawData = analysisResult.data;
       session.verifiedData = aiRefinement.verifiedData;
-      session.confidence = Math.max(
-        analysisResult.confidence,
-        aiRefinement.confidence,
-      );
+      session.confidence = hasContent
+        ? Math.max(analysisResult.confidence, aiRefinement.confidence)
+        : Math.min(0.25, analysisResult.confidence);
       session.warnings = [...combinedWarnings, ...aiRefinement.warnings];
-      session.status = 'READY_FOR_REVIEW';
+      session.status = hasContent ? 'READY_FOR_REVIEW' : 'NEEDS_MANUAL_ENTRY';
       session.updatedAt = new Date();
       this.sessions.set(idSession, session);
 
@@ -646,22 +735,29 @@ export class PdfExamService {
     }
 
     const apiKey = this.configService.get<string>('GROQ_API_KEY')!;
-    const requestBody = {
-      model: this.groqModel,
+    const model = this.getGroqModel();
+    const isCompoundModel = model.startsWith('groq/compound');
+    const requestBody: Record<string, unknown> = {
+      model,
       temperature: 0.1,
       seed: 42,
       max_completion_tokens: 4096,
-      compound_custom: rawPdfUrl
+      ...(isCompoundModel && rawPdfUrl
         ? {
-            tools: {
-              enabled_tools: ['visit_website'],
+            compound_custom: {
+              tools: {
+                enabled_tools: ['visit_website'],
+              },
             },
           }
-        : undefined,
+        : {}),
       messages: [
         {
           role: 'system',
-          content: this.buildGroqSystemPrompt(testType, !!rawPdfUrl),
+          content: this.buildGroqSystemPrompt(
+            testType,
+            isCompoundModel && !!rawPdfUrl,
+          ),
         },
         {
           role: 'user',
@@ -669,7 +765,7 @@ export class PdfExamService {
             rawData,
             testType,
             sourceText,
-            rawPdfUrl,
+            isCompoundModel ? rawPdfUrl : undefined,
           ),
         },
       ],
@@ -680,15 +776,18 @@ export class PdfExamService {
 
     for (let attempt = 0; attempt <= 3; attempt++) {
       try {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        };
+        if (isCompoundModel) {
+          headers['Groq-Model-Version'] = 'latest';
+        }
         const response = await this.fetchWithTimeout(
           this.groqApiUrl,
           {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${apiKey}`,
-              'Groq-Model-Version': 'latest',
-            },
+            headers,
             body: JSON.stringify(requestBody),
           },
           this.GROQ_REQUEST_TIMEOUT_MS,
@@ -1590,12 +1689,14 @@ Visit this URL and inspect the original PDF if you can access it. Use it to conf
 
     switch (questionType) {
       case QuestionType.MULTIPLE_CHOICE: {
-        const correctOptionIndexes = this.sanitizeNumberArray(
-          raw.correctOptionIndexes,
+        const options = this.sanitizeOptionList(raw.options);
+        const correctOptionIndexes = this.sanitizeMcqOptionIndexes(
+          raw,
+          options,
         );
         return {
           type: QuestionType.MULTIPLE_CHOICE,
-          options: this.sanitizeOptionList(raw.options),
+          options,
           correctOptionIndexes,
           isMultiSelect:
             typeof raw.isMultiSelect === 'boolean'
@@ -1627,16 +1728,27 @@ Visit this URL and inspect the original PDF if you can access it. Use it to conf
             'NOT_GIVEN',
           ]),
         };
-      case QuestionType.MATCHING_HEADING:
+      case QuestionType.MATCHING_HEADING: {
+        const headings = this.sanitizeOptionList(raw.headings);
+        const directHeadingIndex = this.pickNonNegativeInt(
+          raw.correctHeadingIndex,
+        );
+        const resolvedHeadingIndex =
+          directHeadingIndex !== undefined
+            ? directHeadingIndex
+            : this.resolveOptionIndexFromLabel(
+                raw.correctHeading ?? raw.correctAnswer,
+                headings,
+              );
         return {
           type: QuestionType.MATCHING_HEADING,
-          headings: this.sanitizeOptionList(raw.headings),
+          headings,
           paragraphRef:
             this.pickNonEmptyString(raw.paragraphRef) ||
             `Paragraph ${questionNumber}`,
-          correctHeadingIndex:
-            this.pickNonNegativeInt(raw.correctHeadingIndex) ?? null,
+          correctHeadingIndex: resolvedHeadingIndex ?? null,
         };
+      }
       case QuestionType.MATCHING_INFORMATION:
         return {
           type: QuestionType.MATCHING_INFORMATION,
@@ -1645,7 +1757,8 @@ Visit this URL and inspect the original PDF if you can access it. Use it to conf
             questionContent,
           paragraphLabels: this.sanitizeStringArray(raw.paragraphLabels),
           correctParagraph:
-            this.pickNonEmptyString(raw.correctParagraph) || null,
+            this.pickNonEmptyString(raw.correctParagraph, raw.correctAnswer) ||
+            null,
         };
       case QuestionType.MATCHING_FEATURES:
         return {
@@ -1655,7 +1768,10 @@ Visit this URL and inspect the original PDF if you can access it. Use it to conf
             questionContent,
           features: this.sanitizeOptionList(raw.features),
           correctFeatureLabel:
-            this.pickNonEmptyString(raw.correctFeatureLabel) || null,
+            this.pickNonEmptyString(
+              raw.correctFeatureLabel,
+              raw.correctAnswer,
+            ) || null,
         };
       case QuestionType.MATCHING_SENTENCE_ENDINGS:
         return {
@@ -1665,7 +1781,10 @@ Visit this URL and inspect the original PDF if you can access it. Use it to conf
             questionContent,
           endings: this.sanitizeOptionList(raw.endings),
           correctEndingLabel:
-            this.pickNonEmptyString(raw.correctEndingLabel) || null,
+            this.pickNonEmptyString(
+              raw.correctEndingLabel,
+              raw.correctAnswer,
+            ) || null,
         };
       case QuestionType.SENTENCE_COMPLETION:
         return {
@@ -1674,7 +1793,7 @@ Visit this URL and inspect the original PDF if you can access it. Use it to conf
             this.pickNonEmptyString(raw.sentenceWithBlank, questionContent) ||
             questionContent,
           maxWords: this.pickPositiveInt(raw.maxWords, inferredMaxWords) || 1,
-          correctAnswers: this.sanitizeStringArray(raw.correctAnswers),
+          correctAnswers: this.sanitizeCompletionAnswers(raw),
         };
       case QuestionType.SUMMARY_COMPLETION:
         return {
@@ -1688,7 +1807,7 @@ Visit this URL and inspect the original PDF if you can access it. Use it to conf
           maxWords: this.pickPositiveInt(raw.maxWords, inferredMaxWords) || 1,
           hasWordBank: this.inferHasWordBank(raw, groupInstructions),
           wordBank: this.sanitizeWordBankList(raw.wordBank),
-          correctAnswers: this.sanitizeStringArray(raw.correctAnswers),
+          correctAnswers: this.sanitizeCompletionAnswers(raw),
           fullParagraph: this.pickNonEmptyString(raw.fullParagraph),
         };
       case QuestionType.NOTE_COMPLETION:
@@ -1698,7 +1817,7 @@ Visit this URL and inspect the original PDF if you can access it. Use it to conf
             this.pickNonEmptyString(raw.noteContext, questionContent) ||
             questionContent,
           maxWords: this.pickPositiveInt(raw.maxWords, inferredMaxWords) || 1,
-          correctAnswers: this.sanitizeStringArray(raw.correctAnswers),
+          correctAnswers: this.sanitizeCompletionAnswers(raw),
           fullNoteText: this.pickNonEmptyString(raw.fullNoteText),
         };
       case QuestionType.TABLE_COMPLETION:
@@ -1707,7 +1826,7 @@ Visit this URL and inspect the original PDF if you can access it. Use it to conf
           rowIndex: this.pickNonNegativeInt(raw.rowIndex, 0) || 0,
           columnIndex: this.pickNonNegativeInt(raw.columnIndex, 0) || 0,
           maxWords: this.pickPositiveInt(raw.maxWords, inferredMaxWords) || 1,
-          correctAnswers: this.sanitizeStringArray(raw.correctAnswers),
+          correctAnswers: this.sanitizeCompletionAnswers(raw),
         };
       case QuestionType.FLOW_CHART_COMPLETION:
         return {
@@ -1718,7 +1837,7 @@ Visit this URL and inspect the original PDF if you can access it. Use it to conf
           maxWords: this.pickPositiveInt(raw.maxWords, inferredMaxWords) || 1,
           hasWordBank: this.inferHasWordBank(raw, groupInstructions),
           wordBank: this.sanitizeWordBankList(raw.wordBank),
-          correctAnswers: this.sanitizeStringArray(raw.correctAnswers),
+          correctAnswers: this.sanitizeCompletionAnswers(raw),
           fullFlowText: this.pickNonEmptyString(raw.fullFlowText),
         };
       case QuestionType.DIAGRAM_LABELING: {
@@ -1783,7 +1902,7 @@ Visit this URL and inspect the original PDF if you can access it. Use it to conf
         return {
           type: QuestionType.SHORT_ANSWER,
           maxWords: this.pickPositiveInt(raw.maxWords, inferredMaxWords) || 1,
-          correctAnswers: this.sanitizeStringArray(raw.correctAnswers),
+          correctAnswers: this.sanitizeCompletionAnswers(raw),
         };
       default:
         return undefined;
@@ -2416,8 +2535,102 @@ Visit this URL and inspect the original PDF if you can access it. Use it to conf
       return null;
     }
 
-    const normalized = value.trim().toUpperCase();
+    let normalized = value
+      .trim()
+      .toUpperCase()
+      .replace(/[\s-]+/g, '_');
+    if (normalized === 'NG' || normalized === 'NOTGIVEN') {
+      normalized = 'NOT_GIVEN';
+    }
+    if (normalized === 'T' && allowedValues.includes('TRUE' as T)) {
+      normalized = 'TRUE';
+    }
+    if (normalized === 'F' && allowedValues.includes('FALSE' as T)) {
+      normalized = 'FALSE';
+    }
+    if (normalized === 'Y' && allowedValues.includes('YES' as T)) {
+      normalized = 'YES';
+    }
+    if (normalized === 'N' && allowedValues.includes('NO' as T)) {
+      normalized = 'NO';
+    }
     return allowedValues.includes(normalized as T) ? (normalized as T) : null;
+  }
+
+  private sanitizeCompletionAnswers(raw: LooseRecord): string[] {
+    const fromCorrect = this.sanitizeStringArray(raw.correctAnswers);
+    if (fromCorrect.length > 0) return fromCorrect;
+
+    const fromAccepted = this.sanitizeStringArray(raw.acceptedAnswers);
+    if (fromAccepted.length > 0) return fromAccepted;
+
+    if (typeof raw.correctAnswer === 'string' && raw.correctAnswer.trim()) {
+      return [raw.correctAnswer.trim()];
+    }
+    return [];
+  }
+
+  private resolveOptionIndexFromLabel(
+    value: unknown,
+    options: Array<{ label: string; text: string }>,
+  ): number | undefined {
+    const numeric = this.pickNonNegativeInt(value);
+    if (numeric !== undefined) {
+      return options.length === 0 || numeric < options.length
+        ? numeric
+        : undefined;
+    }
+    if (typeof value !== 'string' || !value.trim()) return undefined;
+    const token = value.trim();
+    const upper = token.toUpperCase();
+    const byLabel = options.findIndex(
+      (opt) => opt.label.trim().toUpperCase() === upper,
+    );
+    if (byLabel >= 0) return byLabel;
+
+    const letterMatch = upper.match(/^([A-Z])(?:\b|[.):])/);
+    if (letterMatch) {
+      const idx = letterMatch[1].charCodeAt(0) - 65;
+      if (idx >= 0 && (options.length === 0 || idx < options.length)) {
+        return idx;
+      }
+    }
+
+    const byText = options.findIndex(
+      (opt) => opt.text.trim().toLowerCase() === token.toLowerCase(),
+    );
+    return byText >= 0 ? byText : undefined;
+  }
+
+  private sanitizeMcqOptionIndexes(
+    raw: LooseRecord,
+    options: Array<{ label: string; text: string }>,
+  ): number[] {
+    const indexes: number[] = [];
+    if (Array.isArray(raw.correctOptionIndexes)) {
+      for (const entry of raw.correctOptionIndexes) {
+        const resolved = this.resolveOptionIndexFromLabel(entry, options);
+        if (resolved !== undefined) indexes.push(resolved);
+      }
+    }
+    if (indexes.length === 0 && raw.correctOptionIndex !== undefined) {
+      const resolved = this.resolveOptionIndexFromLabel(
+        raw.correctOptionIndex,
+        options,
+      );
+      if (resolved !== undefined) indexes.push(resolved);
+    }
+    if (indexes.length === 0 && typeof raw.correctAnswer === 'string') {
+      const tokens = raw.correctAnswer
+        .split(/[,/]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const token of tokens) {
+        const resolved = this.resolveOptionIndexFromLabel(token, options);
+        if (resolved !== undefined) indexes.push(resolved);
+      }
+    }
+    return [...new Set(indexes)];
   }
 
   private pickPositiveInt(...values: unknown[]): number | undefined {
@@ -2655,6 +2868,430 @@ Visit this URL and inspect the original PDF if you can access it. Use it to conf
 
   private areDeepEqual(left: unknown, right: unknown): boolean {
     return JSON.stringify(left) === JSON.stringify(right);
+  }
+
+  private shouldUseGeminiOcrFallback(parsedData: ExtractedExamData): boolean {
+    const trimmedLen = (parsedData?.rawText || '').trim().length;
+    return Boolean(parsedData?.profile?.likelyImageBased) || trimmedLen < 150;
+  }
+
+  private hasUsableExtractedContent(
+    data: ExtractedRawDataDto | undefined,
+    testType: TestType,
+  ): boolean {
+    if (!data) return false;
+    if (testType === TestType.WRITING) {
+      return (data.writingTasks || []).some((t) => Boolean(t.title?.trim()));
+    }
+    if (testType === TestType.SPEAKING) {
+      return (data.speakingTasks || []).some(
+        (t) => Boolean(t.title?.trim()) || (t.questions || []).length > 0,
+      );
+    }
+    return (data.parts || []).some((p) => {
+      const hasPassage = (p.passage?.content || '').trim().length >= 50;
+      const hasQuestions = (p.questionGroups || []).some(
+        (g) => (g.questions || []).length > 0,
+      );
+      return hasPassage || hasQuestions;
+    });
+  }
+
+  private resolveGeminiOcrModels(): string[] {
+    const primary =
+      this.configService?.get<string>('GEMINI_OCR_MODEL')?.trim() ||
+      'gemini-2.5-flash';
+    const fallback =
+      this.configService?.get<string>('GEMINI_OCR_FALLBACK_MODEL')?.trim() ||
+      'gemini-3.5-flash-lite';
+    const extraFallback = 'gemini-flash-lite-latest';
+    return Array.from(
+      new Set([primary, fallback, extraFallback].filter(Boolean)),
+    );
+  }
+
+  private buildGeminiDirectExtractionPrompt(testType: TestType): string {
+    if (testType === TestType.WRITING) {
+      return [
+        'You are an expert IELTS Academic Writing PDF extractor.',
+        'Inspect ALL pages of the attached PDF visually (including images, charts, tables, diagrams) and extract the Writing tasks into STRICT JSON.',
+        'Return ONLY a single JSON object with this exact shape:',
+        '{',
+        '  "title": "string",',
+        '  "level": "Low" | "Mid" | "High" | "Great",',
+        '  "hasAnswerKeyInPdf": false,',
+        '  "writingTasks": [',
+        '    { "title": "string", "taskType": "TASK1" | "TASK2", "timeLimit": 1200 | 2400, "instructions": "full verbatim prompt text" }',
+        '  ]',
+        '}',
+        'Rules:',
+        '- Transcribe task prompts verbatim. Strip website URLs, headers, and page numbers.',
+        '- Task 1 timeLimit = 1200 seconds (20 min), Task 2 timeLimit = 2400 seconds (40 min).',
+        '- Output valid JSON only, no markdown fences.',
+      ].join('\n');
+    }
+
+    if (testType === TestType.SPEAKING) {
+      return [
+        'You are an expert IELTS Speaking PDF extractor.',
+        'Inspect ALL pages of the attached PDF visually and extract all Speaking parts (Part 1, Part 2 cue card, Part 3) into STRICT JSON.',
+        'Return ONLY a single JSON object with this exact shape:',
+        '{',
+        '  "title": "string",',
+        '  "level": "Low" | "Mid" | "High" | "Great",',
+        '  "hasAnswerKeyInPdf": false,',
+        '  "speakingTasks": [',
+        '    {',
+        '      "title": "Speaking Part 1",',
+        '      "part": "PART1" | "PART2" | "PART3",',
+        '      "questions": [',
+        '        { "topic": "string", "prompt": "question text", "subPrompts": ["bullet 1"], "preparationTime": 0, "speakingTime": 120, "order": 1 }',
+        '      ]',
+        '    }',
+        '  ]',
+        '}',
+        'Rules: strip website headers/footers, keep all questions verbatim, output valid JSON only.',
+      ].join('\n');
+    }
+
+    const isReading = testType === TestType.READING;
+    return [
+      `You are an expert IELTS ${testType} exam extractor with multimodal vision.`,
+      'Inspect EVERY page of the attached PDF visually — including embedded IMAGES of tables, flow charts, diagrams, boxes, and multi-column layouts.',
+      'Return ONLY a single valid JSON object (no markdown fences, no commentary) matching this exact schema:',
+      '{',
+      '  "title": "Exam title from PDF",',
+      '  "level": "Low" | "Mid" | "High" | "Great",',
+      '  "hasAnswerKeyInPdf": true | false,',
+      '  "parts": [',
+      '    {',
+      '      "namePart": "Part 1",',
+      '      "order": 1,',
+      isReading
+        ? '      "passage": { "title": "Exact passage title", "content": "FULL VERBATIM passage text with paragraphs separated by \\n\\n", "numberParagraph": 8 },'
+        : '      "passage": null,',
+      '      "questionGroups": [',
+      '        {',
+      '          "title": "Questions 1-4",',
+      '          "instructions": "Exact instructions from PDF (e.g., Choose NO MORE THAN TWO WORDS from the passage for each answer.)",',
+      '          "questionType": "TRUE_FALSE_NOT_GIVEN" | "YES_NO_NOT_GIVEN" | "MULTIPLE_CHOICE" | "MATCHING_HEADING" | "MATCHING_INFORMATION" | "MATCHING_FEATURES" | "MATCHING_SENTENCE_ENDINGS" | "SENTENCE_COMPLETION" | "SUMMARY_COMPLETION" | "NOTE_COMPLETION" | "TABLE_COMPLETION" | "FLOW_CHART_COMPLETION" | "SHORT_ANSWER",',
+      '          "order": 0,',
+      '          "questions": [',
+      '            {',
+      '              "questionNumber": 1,',
+      '              "content": "Complete readable question prompt",',
+      '              "questionType": "same QuestionType enum",',
+      '              "metadata": { ... }',
+      '            }',
+      '          ]',
+      '        }',
+      '      ]',
+      '    }',
+      '  ]',
+      '}',
+      '',
+      'EXACT metadata shapes by questionType:',
+      '- TRUE_FALSE_NOT_GIVEN: { "type": "TRUE_FALSE_NOT_GIVEN", "statement": "...", "correctAnswer": "TRUE" | "FALSE" | "NOT_GIVEN" }',
+      '- YES_NO_NOT_GIVEN: { "type": "YES_NO_NOT_GIVEN", "statement": "...", "correctAnswer": "YES" | "NO" | "NOT_GIVEN" }',
+      '- MULTIPLE_CHOICE: { "type": "MULTIPLE_CHOICE", "options": [{"label":"A","text":"..."}, ...], "correctOptionIndexes": [0], "isMultiSelect": false } (0-based index: A=0, B=1, C=2, D=3)',
+      '- MATCHING_HEADING: { "type": "MATCHING_HEADING", "headings": [{"label":"i","text":"..."}], "paragraphRef": "Paragraph A", "correctHeadingIndex": 0 }',
+      '- MATCHING_INFORMATION: { "type": "MATCHING_INFORMATION", "statement": "...", "paragraphLabels": ["A","B","C"], "correctParagraph": "B" }',
+      '- MATCHING_FEATURES: { "type": "MATCHING_FEATURES", "statement": "...", "features": [{"label":"A","text":"..."}], "correctFeatureLabel": "A" }',
+      '- MATCHING_SENTENCE_ENDINGS: { "type": "MATCHING_SENTENCE_ENDINGS", "sentenceStem": "...", "endings": [{"label":"A","text":"..."}], "correctEndingLabel": "A" }',
+      '- SENTENCE_COMPLETION: { "type": "SENTENCE_COMPLETION", "sentenceWithBlank": "...", "maxWords": 2, "correctAnswers": ["exact answer"] }',
+      '- SUMMARY_COMPLETION: { "type": "SUMMARY_COMPLETION", "blankLabel": "5", "maxWords": 2, "hasWordBank": false, "correctAnswers": ["exact answer"], "fullParagraph": "..." }',
+      '- NOTE_COMPLETION: { "type": "NOTE_COMPLETION", "noteContext": "...", "maxWords": 2, "correctAnswers": ["exact answer"] }',
+      '- TABLE_COMPLETION: { "type": "TABLE_COMPLETION", "rowIndex": 0, "columnIndex": 1, "maxWords": 2, "correctAnswers": ["exact answer"] }',
+      '- FLOW_CHART_COMPLETION: { "type": "FLOW_CHART_COMPLETION", "stepLabel": "Step description with (18) ______", "maxWords": 3, "hasWordBank": false, "correctAnswers": ["exact answer"], "fullFlowText": "Full flow chart overview" }',
+      '- SHORT_ANSWER: { "type": "SHORT_ANSWER", "maxWords": 2, "correctAnswers": ["exact answer"] }',
+      '',
+      'CRITICAL EXTRACTION RULES:',
+      '1. NEVER skip questions inside images (tables, flow charts, boxes). Visually read EVERY cell/box and create ONE question object for EVERY numbered blank (e.g., 1 through 40 with ZERO gaps).',
+      '2. For TABLE_COMPLETION and FLOW_CHART_COMPLETION questions inside images, carefully read ALL column headers and ALL cells in the same row (including the left column and right-hand example column!). Make each question "content" completely self-contained by including the exact column header and row context around the blank (e.g., "Classification based on: Colour | Associated fact: Red wines use (5) ______ in fermentation. | Related example: (6) ______").',
+      '3. Strip website URLs, watermarks, page headers/footers (e.g. "Page 1", "http://..."), and IGNORE stray tasks belonging to other skills (e.g., a Writing Task 2 prompt at the bottom of a Reading PDF).',
+      isReading
+        ? '4. Split passages into Part 1, Part 2, Part 3 even if "READING PASSAGE 1/2/3" headings are absent (detect each new passage title and its questions). Keep EVERY passage 100% VERBATIM — never summarize or shorten paragraphs.'
+        : '4. Group Listening questions into Part 1 (1-10), Part 2 (11-20), Part 3 (21-30), Part 4 (31-40) matching the PDF sections.',
+      isReading
+        ? '5. ANSWERS RULE: First check if the PDF contains an Answer Key page. If YES, copy all answers verbatim and set "hasAnswerKeyInPdf": true. If NO Answer Key exists in the PDF, set "hasAnswerKeyInPdf": false AND carefully solve EVERY question (1-40) directly from the passages! Before writing each answer, double-check: (a) STRICT WORD LIMIT: count words in every completion/short-answer and NEVER exceed maxWords (e.g. NO MORE THAN TWO WORDS -> 1 or 2 words max, NEVER 3 words); (b) GRAMMATICAL & ROW FIT: plug your answer into the blank sentence and verify it fits grammatically (noun/verb/adjective) AND matches the other columns in that table row (e.g. the example in the right column); (c) TRUE/FALSE/NOT_GIVEN: FALSE means the passage explicitly contradicts the statement, NOT_GIVEN means no information on that claim; (d) MULTIPLE_CHOICE: verify the 0-based index matches the exact option letter.'
+        : '5. ANSWERS RULE: If the PDF contains an Answer Key or transcript with clear answers, fill them and set "hasAnswerKeyInPdf": true. Otherwise set "hasAnswerKeyInPdf": false and leave correctAnswers as [] / correctOptionIndexes as [] / correctAnswer as null — NEVER guess Listening answers without audio/transcript.',
+    ].join('\n');
+  }
+
+  private summarizeQuestionAnswers(
+    data: ExtractedRawDataDto,
+    testType: TestType,
+  ): { totalQuestions: number; missingAnswers: number } {
+    if (testType === TestType.WRITING || testType === TestType.SPEAKING) {
+      return { totalQuestions: 0, missingAnswers: 0 };
+    }
+    let totalQuestions = 0;
+    let missingAnswers = 0;
+    for (const part of data.parts || []) {
+      for (const group of part.questionGroups || []) {
+        for (const q of group.questions || []) {
+          totalQuestions += 1;
+          if (!this.hasResolvedAnswer(q.metadata)) {
+            missingAnswers += 1;
+          }
+        }
+      }
+    }
+    return { totalQuestions, missingAnswers };
+  }
+
+  private hasResolvedAnswer(metadata: Record<string, unknown> | undefined): boolean {
+    if (!metadata || typeof metadata !== 'object') return false;
+    if (typeof metadata.correctAnswer === 'string' && metadata.correctAnswer.trim()) {
+      return true;
+    }
+    if (Array.isArray(metadata.correctAnswers) && metadata.correctAnswers.length > 0) {
+      return true;
+    }
+    if (
+      Array.isArray(metadata.correctOptionIndexes) &&
+      metadata.correctOptionIndexes.length > 0
+    ) {
+      return true;
+    }
+    if (typeof metadata.correctHeadingIndex === 'number') {
+      return true;
+    }
+    if (
+      typeof metadata.correctParagraph === 'string' &&
+      metadata.correctParagraph.trim()
+    ) {
+      return true;
+    }
+    if (
+      typeof metadata.correctFeatureLabel === 'string' &&
+      metadata.correctFeatureLabel.trim()
+    ) {
+      return true;
+    }
+    if (
+      typeof metadata.correctEndingLabel === 'string' &&
+      metadata.correctEndingLabel.trim()
+    ) {
+      return true;
+    }
+    if (Array.isArray(metadata.labels) && metadata.labels.length > 0) {
+      return true;
+    }
+    return false;
+  }
+
+  private async extractExamDirectlyWithGemini(
+    fileBuffer: Buffer,
+    testType: TestType,
+    correlationId: string,
+  ): Promise<{
+    data: ExtractedRawDataDto;
+    hasAnswerKeyInPdf: boolean;
+    model: string;
+    warnings: string[];
+  } | null> {
+    const apiKey = this.configService?.get<string>('GEMINI_API_KEY')?.trim();
+    if (!apiKey) {
+      return null;
+    }
+    const maxBytes = 20 * 1024 * 1024;
+    if (fileBuffer.length > maxBytes) {
+      this.logger.warn(
+        `[${correlationId}] PDF size (${fileBuffer.length} bytes) exceeds 20MB Gemini inline limit; falling back to local parser`,
+      );
+      return null;
+    }
+
+    const models = this.resolveGeminiOcrModels();
+    const prompt = this.buildGeminiDirectExtractionPrompt(testType);
+    const ai = new GoogleGenAI({ apiKey });
+    const base64Pdf = fileBuffer.toString('base64');
+
+    for (let idx = 0; idx < models.length; idx++) {
+      const model = models[idx];
+      try {
+        this.logger.log(
+          `[${correlationId}] Running direct Gemini multimodal extraction (${model})`,
+        );
+        const config: Record<string, unknown> = {
+          temperature: 0,
+          responseMimeType: 'application/json',
+          maxOutputTokens: 32768,
+        };
+        // Gemini 2.5 models support thinkingConfig.thinkingBudget; cap it tightly
+        // so verbatim passages + 40 questions never exhaust output tokens.
+        if (model.startsWith('gemini-2.5')) {
+          config.thinkingConfig = {
+            thinkingBudget: testType === TestType.READING ? 1024 : 0,
+          };
+        }
+        const response = await ai.models.generateContent({
+          model,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: 'application/pdf',
+                    data: base64Pdf,
+                  },
+                },
+                { text: prompt },
+              ],
+            },
+          ],
+          config,
+        });
+
+        const rawText = (response.text || '').trim();
+        if (!rawText) {
+          const finishReason =
+            (response as any)?.candidates?.[0]?.finishReason || 'UNKNOWN';
+          this.logger.warn(
+            `[${correlationId}] Gemini (${model}) returned empty response (finishReason=${finishReason})`,
+          );
+          continue;
+        }
+
+        const parsed = this.extractJsonObject(rawText);
+        if (!parsed) {
+          this.logger.warn(
+            `[${correlationId}] Gemini (${model}) returned unparseable JSON`,
+          );
+          continue;
+        }
+
+        const fallbackEmpty: ExtractedRawDataDto = {
+          title: `IELTS ${testType} Practice Test`,
+          level: 'Mid',
+        };
+        const sanitized = this.normalizeVerifiedData(
+          parsed,
+          fallbackEmpty,
+          testType,
+        );
+
+        if (!this.hasUsableExtractedContent(sanitized, testType)) {
+          this.logger.warn(
+            `[${correlationId}] Gemini (${model}) produced unusable exam content`,
+          );
+          continue;
+        }
+
+        const warnings: string[] = [];
+        if (idx > 0) {
+          warnings.push(
+            `Đã tự động chuyển sang model dự phòng (${model}) để hoàn tất trích xuất.`,
+          );
+        }
+
+        return {
+          data: sanitized,
+          hasAnswerKeyInPdf: parsed.hasAnswerKeyInPdf === true,
+          model,
+          warnings,
+        };
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error);
+        this.logger.warn(
+          `[${correlationId}] Direct Gemini extraction failed on ${model}: ${errMsg}`,
+        );
+      }
+    }
+
+    return null;
+  }
+
+  private async ocrPdfWithGemini(
+    fileBuffer: Buffer,
+    testType: TestType,
+    correlationId: string,
+  ): Promise<ExtractedExamData | null> {
+    const apiKey = this.configService?.get<string>('GEMINI_API_KEY')?.trim();
+    if (!apiKey) {
+      this.logger.warn(
+        `[${correlationId}] Image-based PDF detected but GEMINI_API_KEY is missing; skipping Gemini OCR fallback`,
+      );
+      return null;
+    }
+    const maxBytes = 20 * 1024 * 1024;
+    if (fileBuffer.length > maxBytes) {
+      this.logger.warn(
+        `[${correlationId}] PDF size (${fileBuffer.length} bytes) exceeds 20MB Gemini inline limit; skipping Gemini OCR fallback`,
+      );
+      return null;
+    }
+
+    const model =
+      this.configService?.get<string>('GEMINI_OCR_MODEL')?.trim() ||
+      'gemini-2.5-flash';
+    this.logger.log(
+      `[${correlationId}] Low/no text layer detected; running Gemini PDF OCR fallback (${model})`,
+    );
+
+    try {
+      const ai = new GoogleGenAI({ apiKey });
+      const response = await ai.models.generateContent({
+        model,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                inlineData: {
+                  mimeType: 'application/pdf',
+                  data: fileBuffer.toString('base64'),
+                },
+              },
+              {
+                text:
+                  `Perform accurate verbatim OCR on this IELTS ${testType} exam PDF. ` +
+                  'Transcribe ALL visible text in natural reading order, preserving exact headings, ' +
+                  'PASSAGE/PART/SECTION labels, instructions, numbered questions (1., 2., ...), ' +
+                  'options (A, B, C, D), and tables. Output plain text only with blank lines between sections. ' +
+                  'Do NOT wrap in markdown code fences, do NOT add commentary, and do NOT invent missing text.',
+              },
+            ],
+          },
+        ],
+      });
+
+      const ocrText = (response.text || '')
+        .replace(/^```(?:text|markdown)?\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+
+      if (ocrText.length < 50) {
+        this.logger.warn(
+          `[${correlationId}] Gemini OCR returned insufficient text (${ocrText.length} chars)`,
+        );
+        return null;
+      }
+
+      this.logger.log(
+        `[${correlationId}] Gemini PDF OCR succeeded (${ocrText.length} chars)`,
+      );
+
+      return this.convertDoclingToParsedData(
+        {
+          text: ocrText,
+          markdown: ocrText,
+          confidence: Math.min(0.95, Math.max(0.75, ocrText.length / 1000)),
+          warnings: [
+            'Extracted via Gemini PDF OCR fallback (Docling unavailable)',
+          ],
+        },
+        testType,
+      );
+    } catch (error) {
+      this.logger.warn(
+        `[${correlationId}] Gemini PDF OCR fallback failed`,
+        error,
+      );
+      return null;
+    }
   }
 
   private convertDoclingToParsedData(

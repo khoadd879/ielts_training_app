@@ -66,6 +66,13 @@ export class DoclingService {
     return this.isAvailable;
   }
 
+  async ensureDoclingAvailable(): Promise<boolean> {
+    if (!this.isAvailable) {
+      await this.checkAvailability();
+    }
+    return this.isAvailable;
+  }
+
   /**
    * Convert PDF to structured text using Docling REST API
    */
