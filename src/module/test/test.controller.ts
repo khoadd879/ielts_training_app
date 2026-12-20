@@ -26,6 +26,7 @@ import { ApiBearerAuth, ApiConsumes, ApiBody } from '@nestjs/swagger';
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import { Public } from 'src/decorator/customize';
 import { PaginationDto } from '../../common/dto/pagination.dto';
+import { GetAllTestQueryDto } from './dto/get-all-test-query.dto';
 
 @Controller('test')
 @ApiBearerAuth()
@@ -123,8 +124,8 @@ export class TestController {
 
   @Get('get-all-test')
   @Public()
-  getAllTest(@Query() pagination: PaginationDto) {
-    return this.testService.findAll(pagination);
+  getAllTest(@Query() query: GetAllTestQueryDto) {
+    return this.testService.findAll(query);
   }
 
   @Get('get-detail-in-test/:idTest')

@@ -16,7 +16,15 @@ import { CloudinaryService } from 'src/cloudinary/cloudinary.service';
 import { UsersService } from '../users/users.service';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import type { Cache } from 'cache-manager';
-import { QuestionType, TestType } from '@prisma/client';
+import {
+  Level,
+  Prisma,
+  QuestionType,
+  SpeakingPartType,
+  TestType,
+  WritingTaskType,
+} from '@prisma/client';
+import { GetAllTestQueryDto } from './dto/get-all-test-query.dto';
 
 @Injectable()
 export class TestService {
@@ -166,19 +174,100 @@ export class TestService {
     };
   }
 
-  async findAll(pagination: { page: number; limit: number; skip: number }) {
-    const { page, limit, skip } = pagination;
+  async findAll(
+    query: Pick<
+      GetAllTestQueryDto,
+      'page' | 'limit' | 'skip' | 'testType' | 'level' | 'questionType' | 'part' | 'search'
+    >,
+  ) {
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 20;
+    const skip = query.skip ?? (page - 1) * limit;
+    const normalizedQuestionType = query.questionType?.trim().toUpperCase() || undefined;
+    const normalizedPart =
+      query.part != null && Number.isFinite(Number(query.part))
+        ? Number(query.part)
+        : undefined;
 
-    // Fetch tests with their attempt count and average band score.
-    // This avoids touching the DB schema — we compute aggregates on read.
-    const [tests, bandAgg, total] = await Promise.all([
+    const where: Prisma.TestWhereInput = {};
+    if (query.testType) where.testType = query.testType;
+    if (query.level) where.level = query.level;
+    if (query.search?.trim()) {
+      where.title = { contains: query.search.trim(), mode: 'insensitive' };
+    }
+
+    if (normalizedQuestionType) {
+      const isRlQuestionType = Object.values(QuestionType).includes(
+        normalizedQuestionType as QuestionType,
+      );
+      const isWritingTaskType = Object.values(WritingTaskType).includes(
+        normalizedQuestionType as WritingTaskType,
+      );
+      const isSpeakingPartType = Object.values(SpeakingPartType).includes(
+        normalizedQuestionType as SpeakingPartType,
+      );
+
+      if (isRlQuestionType) {
+        where.parts = {
+          some: {
+            questionGroups: {
+              some: {
+                questionType: normalizedQuestionType as QuestionType,
+                questions: { some: {} },
+              },
+            },
+          },
+        };
+      } else if (isWritingTaskType) {
+        where.writingTasks = {
+          some: { taskType: normalizedQuestionType as WritingTaskType },
+        };
+      } else if (isSpeakingPartType) {
+        where.speakingTasks = {
+          some: { part: normalizedQuestionType as SpeakingPartType },
+        };
+      } else {
+        return {
+          message: 'All tests retrieved',
+          data: [],
+          status: 200,
+          meta: { page, limit, total: 0 },
+        };
+      }
+    }
+
+    // Only select lightweight scalar structure metadata (no passage.content, no question.metadata).
+    // When `part` filter is provided we normalize 0-based / 1-based Part.order after fetch so
+    // both manual tests (order 0,1,2) and PDF-imported tests (order 1,2,3) match consistently.
+    const needsPartPostFilter = normalizedPart !== undefined;
+
+    const [tests, bandAgg, totalFromDb] = await Promise.all([
       this.databaseService.test.findMany({
-        skip,
-        take: limit,
+        where,
+        ...(needsPartPostFilter ? {} : { skip, take: limit }),
         orderBy: { createdAt: 'desc' },
         include: {
           _count: {
             select: { userTestResults: true },
+          },
+          parts: {
+            orderBy: { order: 'asc' },
+            select: {
+              order: true,
+              questionGroups: {
+                orderBy: { order: 'asc' },
+                select: {
+                  questionType: true,
+                  _count: { select: { questions: true } },
+                },
+              },
+            },
+          },
+          writingTasks: {
+            select: { taskType: true },
+          },
+          speakingTasks: {
+            select: { part: true },
           },
         },
       }),
@@ -187,24 +276,106 @@ export class TestService {
         where: { status: 'FINISHED' },
         _avg: { bandScore: true },
       }),
-      this.databaseService.test.count(),
+      needsPartPostFilter
+        ? Promise.resolve(0)
+        : this.databaseService.test.count({ where }),
     ]);
 
     const avgByTest = new Map(
       bandAgg.map((row) => [row.idTest, row._avg.bandScore ?? null]),
     );
 
-    const data = tests.map((t) => ({
-      ...t,
-      attempts: t._count?.userTestResults ?? 0,
-      avgBand: avgByTest.get(t.idTest) ?? null,
-    }));
+    const enriched = tests.map((t) => {
+      const { parts, writingTasks, speakingTasks, ...testRest } = t;
+      const typeCounts: Record<string, number> = {};
+      let partSummary: Array<{
+        partNumber: number;
+        questionTypes: string[];
+        totalQuestions: number;
+      }> = [];
+
+      if (t.testType === TestType.WRITING) {
+        const sortedTasks = [...(writingTasks ?? [])].sort((a, b) =>
+          a.taskType.localeCompare(b.taskType),
+        );
+        partSummary = sortedTasks.map((wt) => {
+          const partNumber = wt.taskType === WritingTaskType.TASK2 ? 2 : 1;
+          typeCounts[wt.taskType] = (typeCounts[wt.taskType] ?? 0) + 1;
+          return {
+            partNumber,
+            questionTypes: [wt.taskType],
+            totalQuestions: 1,
+          };
+        });
+      } else if (t.testType === TestType.SPEAKING) {
+        const sortedTasks = [...(speakingTasks ?? [])].sort((a, b) =>
+          a.part.localeCompare(b.part),
+        );
+        partSummary = sortedTasks.map((st) => {
+          const partNumber =
+            st.part === SpeakingPartType.PART3
+              ? 3
+              : st.part === SpeakingPartType.PART2
+                ? 2
+                : 1;
+          typeCounts[st.part] = (typeCounts[st.part] ?? 0) + 1;
+          return {
+            partNumber,
+            questionTypes: [st.part],
+            totalQuestions: 1,
+          };
+        });
+      } else {
+        partSummary = (parts ?? []).map((p, idx) => {
+          const partTypes = new Set<string>();
+          let partQuestions = 0;
+          for (const g of p.questionGroups ?? []) {
+            const count = g._count?.questions ?? 0;
+            if (count <= 0) continue;
+            partTypes.add(g.questionType);
+            typeCounts[g.questionType] = (typeCounts[g.questionType] ?? 0) + count;
+            partQuestions += count;
+          }
+          return {
+            partNumber: idx + 1,
+            questionTypes: Array.from(partTypes),
+            totalQuestions: partQuestions,
+          };
+        });
+      }
+
+      return {
+        ...testRest,
+        attempts: t._count?.userTestResults ?? 0,
+        avgBand: avgByTest.get(t.idTest) ?? null,
+        questionTypes: Object.keys(typeCounts),
+        questionTypeCounts: typeCounts,
+        partSummary,
+      };
+    });
+
+    if (needsPartPostFilter) {
+      const filtered = enriched.filter((t) =>
+        t.partSummary.some(
+          (p) =>
+            p.partNumber === normalizedPart &&
+            (!normalizedQuestionType ||
+              p.questionTypes.includes(normalizedQuestionType)),
+        ),
+      );
+      return {
+        message: 'All tests retrieved',
+        data: filtered.slice(skip, skip + limit),
+        status: 200,
+        meta: { page, limit, total: filtered.length },
+      };
+    }
 
     return {
       message: 'All tests retrieved',
-      data,
+      data: enriched,
       status: 200,
-      meta: { page, limit, total },
+      meta: { page, limit, total: totalFromDb },
     };
   }
 
@@ -368,13 +539,13 @@ export class TestService {
     });
     if (!test) throw new NotFoundException('Test not found');
 
-    const parts = test.parts.map((part) => {
+    const parts = test.parts.map((part, idx) => {
       const grouped = new Map<string, number>();
       for (const q of part.questions) {
         grouped.set(q.questionType, (grouped.get(q.questionType) ?? 0) + 1);
       }
       return {
-        partNumber: part.order,
+        partNumber: idx + 1,
         totalQuestions: part.questions.length,
         questionTypes: Array.from(grouped.entries()).map(([type, count]) => ({ type, count })),
         hasPassage: !!part.passage,

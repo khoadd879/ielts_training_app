@@ -69,7 +69,7 @@ export class UserTestResultService {
       orderBy: {
         createdAt: 'desc',
       },
-      take: 10,
+      take: 50,
       select: {
         idTestResult: true,
         idTest: true,
@@ -1151,13 +1151,13 @@ export class UserTestResultService {
       { part: SpeakingPartType.PART2, file: files.part2Audio?.[0] },
       { part: SpeakingPartType.PART3, file: files.part3Audio?.[0] },
     ];
-    const uploads = await Promise.all(
-      parts.filter(({ file }) => file).map(async ({ part, file }) => {
+    const pendingUploads = parts
+      .filter(({ file }) => Boolean(file))
+      .map(({ part, file }) => {
         const task = tasks.find((candidate) => candidate.part === part);
         if (!task) throw new BadRequestException(`This test is missing ${part}.`);
-        return { idSpeakingTask: task.idSpeakingTask, audioUrl: await this.speakingService.uploadAudio(file!) };
-      }),
-    );
+        return { part, idSpeakingTask: task.idSpeakingTask, file: file! };
+      });
 
     const finishedAt = new Date();
     const finalized = await this.databaseService.$transaction(async (tx) => {
@@ -1171,20 +1171,25 @@ export class UserTestResultService {
         where: { idTestResult, idUser },
         orderBy: [{ submittedAt: 'desc' }, { idSpeakingSubmission: 'desc' }],
       });
-      const retained: ((typeof previous)[number] & { part: SpeakingPartType })[] = [];
+      const retained: ((typeof previous)[number] & {
+        part: SpeakingPartType;
+        pendingFile?: Express.Multer.File;
+      })[] = [];
       for (const task of tasks) {
         const existing = previous.find(({ idSpeakingTask }) => idSpeakingTask === task.idSpeakingTask);
-        const upload = uploads.find(({ idSpeakingTask }) => idSpeakingTask === task.idSpeakingTask);
-        if (!upload && (!existing || uploads.length)) continue;
+        const pendingUpload = pendingUploads.find(({ idSpeakingTask }) => idSpeakingTask === task.idSpeakingTask);
+        if (!pendingUpload && (!existing || pendingUploads.length)) continue;
 
-        if (existing && !upload && (existing.aiGradingStatus === 'COMPLETED' || existing.aiGradingStatus === 'FAILED')) {
+        if (existing && !pendingUpload && (existing.aiGradingStatus === 'COMPLETED' || existing.aiGradingStatus === 'FAILED')) {
           retained.push({ ...existing, part: task.part });
           continue;
         }
 
         const grading = {
           gradingRevision: randomUUID(),
-          gradingDispatchPending: true,
+          // Only mark ready for RabbitMQ dispatch immediately when audioUrl is already stored;
+          // freshly uploaded buffers will flip gradingDispatchPending=true right after Cloudinary finishes.
+          gradingDispatchPending: !pendingUpload,
           aiGradingStatus: 'PENDING' as const,
           aiOverallScore: null,
           aiDetailedFeedback: Prisma.DbNull,
@@ -1195,13 +1200,23 @@ export class UserTestResultService {
               where: { idSpeakingSubmission: existing.idSpeakingSubmission },
               data: {
                 ...grading,
-                ...(upload && { audioUrl: upload.audioUrl, transcript: null }),
+                ...(pendingUpload && { audioUrl: '', transcript: null }),
               },
             })
           : await tx.userSpeakingSubmission.create({
-              data: { ...grading, idUser, idTestResult, ...upload! },
+              data: {
+                ...grading,
+                idUser,
+                idTestResult,
+                idSpeakingTask: task.idSpeakingTask,
+                audioUrl: '',
+              },
             });
-        retained.push({ ...stored, part: task.part });
+        retained.push({
+          ...stored,
+          part: task.part,
+          pendingFile: pendingUpload?.file,
+        });
       }
 
       await tx.userSpeakingSubmission.deleteMany({
@@ -1231,30 +1246,24 @@ export class UserTestResultService {
       };
     }
 
-    await this.speakingService.dispatchSpeakingGrading(idTestResult);
     const { bandScore, submissions } = finalized;
-    const xpGained = await this.calculateXpGained(idUser, testResult.idTest, idTestResult, testResult.test.level, bandScore);
-    await this.handleXpAndStreak(idUser, xpGained);
-    await this.markDailyTaskComplete(idUser, TestType.SPEAKING);
-    if (submissions.length) {
-      try {
-        await this.rabbitMQService.publishGradingTrackPerf({
-          type: 'track_question_type_performance',
-          idUser,
-          idTestResult,
-          skillType: 'SPEAKING',
-          enqueuedAt: new Date().toISOString(),
-        });
-      } catch (error) {
-        this.logger.error(`Failed to enqueue track_perf for speaking user ${idUser}`, error);
-      }
-    }
+
+    // Upload audio to Cloudinary, dispatch RabbitMQ grading, and update XP/streak asynchronously
+    // so the browser transitions to the AI Grading Loading screen immediately (<500ms).
+    void this.processSpeakingSubmissionAsync(
+      idUser,
+      testResult.idTest,
+      idTestResult,
+      testResult.test.level,
+      bandScore,
+      submissions,
+    );
 
     return {
       message: 'Speaking test submitted.',
       data: {
         idTestResult,
-        xpGained,
+        xpGained: 0,
         bandScore,
         breakdown: Object.fromEntries(parts.map(({ part }) => [
           part,
@@ -1273,6 +1282,77 @@ export class UserTestResultService {
       },
       status: 200,
     };
+  }
+
+  private async processSpeakingSubmissionAsync(
+    idUser: string,
+    idTest: string,
+    idTestResult: string,
+    level: Level,
+    bandScore: number,
+    submissions: Array<{
+      idSpeakingSubmission: string;
+      part: SpeakingPartType;
+      pendingFile?: Express.Multer.File;
+    }>,
+  ): Promise<void> {
+    try {
+      const filesToUpload = submissions.filter((row) => Boolean(row.pendingFile));
+      if (filesToUpload.length > 0) {
+        await Promise.all(
+          filesToUpload.map(async (row) => {
+            try {
+              const audioUrl = await this.speakingService.uploadAudio(row.pendingFile!);
+              await this.databaseService.userSpeakingSubmission.update({
+                where: { idSpeakingSubmission: row.idSpeakingSubmission },
+                data: { audioUrl, gradingDispatchPending: true },
+              });
+            } catch (uploadError) {
+              this.logger.error(
+                `Failed to upload speaking audio for submission ${row.idSpeakingSubmission}`,
+                uploadError,
+              );
+              await this.databaseService.userSpeakingSubmission.update({
+                where: { idSpeakingSubmission: row.idSpeakingSubmission },
+                data: {
+                  aiGradingStatus: 'FAILED',
+                  gradingDispatchPending: false,
+                  gradedAt: new Date(),
+                  aiDetailedFeedback: {
+                    error: 'Không thể tải bản ghi âm lên hệ thống lưu trữ. Vui lòng thử nộp lại.',
+                  },
+                },
+              });
+            }
+          }),
+        );
+      }
+
+      await this.speakingService.dispatchSpeakingGrading(idTestResult);
+
+      const xpGained = await this.calculateXpGained(idUser, idTest, idTestResult, level, bandScore);
+      await this.handleXpAndStreak(idUser, xpGained);
+      await this.markDailyTaskComplete(idUser, TestType.SPEAKING);
+
+      if (submissions.length) {
+        try {
+          await this.rabbitMQService.publishGradingTrackPerf({
+            type: 'track_question_type_performance',
+            idUser,
+            idTestResult,
+            skillType: 'SPEAKING',
+            enqueuedAt: new Date().toISOString(),
+          });
+        } catch (error) {
+          this.logger.error(`Failed to enqueue track_perf for speaking user ${idUser}`, error);
+        }
+      }
+    } catch (error) {
+      this.logger.error(
+        `Async speaking post-submit pipeline failed for result ${idTestResult}`,
+        error,
+      );
+    }
   }
 
   /**
@@ -1391,6 +1471,8 @@ export class UserTestResultService {
       await this.cache.del(`weekly:${idUser}:1`);
       await this.cache.del(`study-plan:${idUser}:6`);
       await this.cache.del(`study-plan:${idUser}:3`);
+      await this.cache.del(`study-plan:${idUser}:12`);
+      await this.cache.del(`part-perf:${idUser}`);
       await this.cache.del(`statistics:overall:${idUser}`);
       await this.cache.del(`statistics:daily:${idUser}`);
       await this.cache.del(`statistics:overview:${idUser}`);
