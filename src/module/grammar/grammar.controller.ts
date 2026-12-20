@@ -17,6 +17,10 @@ import { GrammarService } from './grammar.service';
 import { CreateGrammarDto } from './dto/create-grammar.dto';
 import { UpdateGrammarDto } from './dto/update-grammar.dto';
 import {
+  CreateGrammarExerciseDto,
+  UpdateGrammarExerciseDto,
+} from './dto/grammar-exercise.dto';
+import {
   SubmitGrammarPracticeDto,
   SubmitGrammarAnswerDto,
 } from './dto/practice-grammar.dto';
@@ -205,5 +209,54 @@ export class GrammarController {
     @Req() req: GrammarRequest,
   ) {
     return this.grammarService.saveViolation({ ...body, idUser: this.getOwnId(body.idUser, req) });
+  }
+
+  @Get(':idGrammar/exercises')
+  async getExercisesForTeacher(
+    @Param('idGrammar') idGrammar: string,
+    @Req() req: GrammarRequest,
+  ) {
+    return this.grammarService.getExercisesForTeacher(
+      idGrammar,
+      req.user.userId,
+    );
+  }
+
+  @Post(':idGrammar/exercises')
+  async createExercise(
+    @Param('idGrammar') idGrammar: string,
+    @Body() dto: CreateGrammarExerciseDto,
+    @Req() req: GrammarRequest,
+  ) {
+    return this.grammarService.createExercise(idGrammar, dto, req.user.userId);
+  }
+
+  @Patch('exercises/:idExercise')
+  async updateExercise(
+    @Param('idExercise') idExercise: string,
+    @Body() dto: UpdateGrammarExerciseDto,
+    @Req() req: GrammarRequest,
+  ) {
+    return this.grammarService.updateExercise(
+      idExercise,
+      dto,
+      req.user.userId,
+    );
+  }
+
+  @Delete('exercises/:idExercise')
+  async deleteExercise(
+    @Param('idExercise') idExercise: string,
+    @Req() req: GrammarRequest,
+  ) {
+    return this.grammarService.deleteExercise(idExercise, req.user.userId);
+  }
+
+  @Get(':idGrammar')
+  async getLessonDetail(
+    @Param('idGrammar') idGrammar: string,
+    @Req() req: GrammarRequest,
+  ) {
+    return this.grammarService.getLessonDetail(idGrammar, req.user.userId);
   }
 }

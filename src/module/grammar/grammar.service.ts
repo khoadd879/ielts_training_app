@@ -12,9 +12,14 @@ import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import type { Cache } from 'cache-manager';
 import { CreateGrammarDto } from './dto/create-grammar.dto';
 import { UpdateGrammarDto } from './dto/update-grammar.dto';
+import {
+  CreateGrammarExerciseDto,
+  UpdateGrammarExerciseDto,
+} from './dto/grammar-exercise.dto';
 import { DatabaseService } from 'src/database/database.service';
 import { Role } from '@prisma/client';
 import { fisherYatesShuffle } from 'src/common/shuffle.util';
+import { getStudyDay } from 'src/core/utils/study-day.util';
 
 @Injectable()
 export class GrammarService {
@@ -135,12 +140,166 @@ export class GrammarService {
 
   async findAll() {
     const data = await this.databaseService.grammar.findMany({
-      orderBy: { createdAt: 'asc' },
+      orderBy: [
+        { exercises: { _count: 'desc' } },
+        { order: 'asc' },
+        { createdAt: 'asc' },
+      ],
+      include: {
+        _count: {
+          select: { exercises: true },
+        },
+        categories: {
+          select: { idGrammarCategory: true },
+        },
+      },
     });
     return {
       message: 'Grammars retrieved successfully',
       data,
       status: 200,
+    };
+  }
+
+  private parseJsonArray(raw: unknown): unknown[] {
+    if (Array.isArray(raw)) return raw;
+    if (typeof raw === 'string') {
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  }
+
+  private normalizeExamples(
+    raw: unknown,
+  ): Array<{ sentence: string; note?: string }> {
+    const items = this.parseJsonArray(raw);
+    const result: Array<{ sentence: string; note?: string }> = [];
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const sentence =
+        typeof obj.sentence === 'string' ? obj.sentence.trim() : '';
+      if (!sentence) continue;
+      const note = typeof obj.note === 'string' ? obj.note.trim() : '';
+      result.push(note ? { sentence, note } : { sentence });
+    }
+    return result;
+  }
+
+  private normalizeCommonMistakes(
+    raw: unknown,
+  ): Array<{ wrong: string; right: string; explanation?: string }> {
+    const items = this.parseJsonArray(raw);
+    const result: Array<{
+      wrong: string;
+      right: string;
+      explanation?: string;
+    }> = [];
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      if (Boolean(obj.type) && obj.type !== 'error_correction') {
+        continue;
+      }
+      const wrongRaw =
+        typeof obj.wrong === 'string'
+          ? obj.wrong
+          : typeof obj.mistake === 'string'
+            ? obj.mistake
+            : '';
+      const rightRaw =
+        typeof obj.right === 'string'
+          ? obj.right
+          : typeof obj.correction === 'string'
+            ? obj.correction
+            : typeof obj.correct === 'string'
+              ? obj.correct
+              : '';
+      const wrong = wrongRaw.trim();
+      const right = rightRaw.trim();
+      if (!wrong || !right || wrong.toLowerCase() === right.toLowerCase()) {
+        continue;
+      }
+      const explanation =
+        typeof obj.explanation === 'string' ? obj.explanation.trim() : '';
+      result.push(
+        explanation ? { wrong, right, explanation } : { wrong, right },
+      );
+    }
+    return result;
+  }
+
+  async getLessonDetail(idGrammar: string, idUser: string) {
+    const grammar = await this.databaseService.grammar.findUnique({
+      where: { idGrammar },
+      include: {
+        _count: { select: { exercises: true } },
+      },
+    });
+
+    if (!grammar) {
+      throw new NotFoundException('Grammar topic not found');
+    }
+
+    const now = new Date();
+    const [prof, srRecords] = await Promise.all([
+      this.databaseService.userGrammarProficiency.findUnique({
+        where: { idUser_idGrammar: { idUser, idGrammar } },
+      }),
+      this.databaseService.userGrammarExerciseSR.findMany({
+        where: { idUser, nextReviewAt: { lte: now } },
+        select: { idExercise: true },
+      }),
+    ]);
+
+    const dueExerciseIds = srRecords.map((r) => r.idExercise);
+    const dueExercises = dueExerciseIds.length
+      ? await this.databaseService.grammarExercise.findMany({
+          where: { id: { in: dueExerciseIds }, idGrammar },
+          select: { id: true },
+        })
+      : [];
+
+    const exerciseCount = grammar._count?.exercises ?? 0;
+    const totalAttempts = prof?.totalAttempts ?? 0;
+    const correctCount = prof?.correctCount ?? 0;
+    const wrongCount = prof?.wrongCount ?? 0;
+    const violations = prof?.violations ?? 0;
+    const accuracy =
+      totalAttempts > 0 ? Math.round((correctCount / totalAttempts) * 100) : 0;
+    const percentage =
+      exerciseCount > 0
+        ? Math.min(100, Math.round((totalAttempts / exerciseCount) * 100))
+        : 0;
+
+    return {
+      message: 'Grammar lesson retrieved successfully',
+      status: 200,
+      data: {
+        idGrammar: grammar.idGrammar,
+        title: grammar.title,
+        explanation: grammar.explanation,
+        level: grammar.level,
+        cefr: this.levelToCefr(grammar.level as unknown as string),
+        examples: this.normalizeExamples(grammar.examples),
+        commonMistakes: this.normalizeCommonMistakes(grammar.commonMistakes),
+        exerciseCount,
+        dueCount: dueExercises.length,
+        progress: {
+          proficiency: prof?.proficiency ?? ProficiencyLevel.UNKNOWN,
+          totalAttempts,
+          correctCount,
+          wrongCount,
+          accuracy,
+          violations,
+          percentage,
+        },
+      },
     };
   }
 
@@ -440,7 +599,21 @@ export class GrammarService {
       }
     }
 
-    const topics = grammars.map((g, idx) => {
+    const topics: Array<{
+      id: string;
+      title: string;
+      desc: string;
+      level: string;
+      duration: number;
+      exercises: number;
+      progress: number;
+      status: 'done' | 'current' | 'available' | 'locked';
+      proficiency: ProficiencyLevel;
+      accuracy: number;
+    }> = [];
+
+    for (let idx = 0; idx < grammars.length; idx++) {
+      const g = grammars[idx];
       const prof = proficiencyById.get(g.idGrammar) || ProficiencyLevel.UNKNOWN;
       const acc = accuracyById.get(g.idGrammar) || { total: 0, correct: 0 };
       const accuracy =
@@ -459,7 +632,7 @@ export class GrammarService {
       const isFirst = idx === 0;
       const previousTopic = idx > 0 ? topics[idx - 1] : null;
       const previousDone = previousTopic?.status === 'done';
-      const status =
+      const status: 'done' | 'current' | 'available' | 'locked' =
         progress >= 100 || prof === ProficiencyLevel.STRONG || accuracy >= 85
           ? 'done'
           : prof === ProficiencyLevel.MEDIUM || attempted > 0
@@ -468,7 +641,7 @@ export class GrammarService {
               ? 'available'
               : 'locked';
 
-      return {
+      topics.push({
         id: g.idGrammar,
         title: g.title,
         desc: g.explanation,
@@ -479,8 +652,8 @@ export class GrammarService {
         status,
         proficiency: prof,
         accuracy,
-      };
-    });
+      });
+    }
 
     // Category-level summary
     const doneCount = topics.filter((t) => t.status === 'done').length;
@@ -723,28 +896,37 @@ export class GrammarService {
         .toLowerCase()
         .replace(/\s+/g, ' ')
         .replace(/[.!?]+$/, '');
+    const matchesAny = (primary: unknown, extras: unknown): boolean => {
+      const target = norm(userAnswer);
+      if (!target) return false;
+      const candidates = [
+        primary,
+        ...(Array.isArray(extras) ? extras : []),
+      ]
+        .map((val) => norm(val))
+        .filter((val) => val.length > 0);
+      return candidates.includes(target);
+    };
     switch (exercise.type) {
       case 'error_correction': {
-        const expected = norm(c.correct);
         return {
-          isCorrect: expected.length > 0 && expected === norm(userAnswer),
+          isCorrect: matchesAny(c.correct, c.acceptedAnswers),
           correctAnswer: c.correct,
-          explanation: c.explanation,
+          explanation: c.explanation || c.hint,
         };
       }
       case 'cloze': {
-        const expected = norm(c.answer);
         return {
-          isCorrect: expected.length > 0 && expected === norm(userAnswer),
+          isCorrect: matchesAny(c.answer, c.acceptedAnswers),
           correctAnswer: c.answer,
-          explanation: c.hint,
+          explanation: c.explanation || c.hint,
         };
       }
       case 'transformation': {
-        const expected = norm(c.correct);
         return {
-          isCorrect: expected.length > 0 && expected === norm(userAnswer),
+          isCorrect: matchesAny(c.correct, c.acceptedAnswers),
           correctAnswer: c.correct,
+          explanation: c.explanation,
         };
       }
       case 'multiple_choice': {
@@ -753,8 +935,12 @@ export class GrammarService {
           ? c.options[idx]
           : undefined;
         return {
-          isCorrect: typeof correctText === 'string' && /^\d+$/.test(userAnswer.trim()) && Number(userAnswer) === idx,
+          isCorrect:
+            typeof correctText === 'string' &&
+            /^\d+$/.test(userAnswer.trim()) &&
+            Number(userAnswer) === idx,
           correctAnswer: correctText,
+          explanation: c.explanation,
         };
       }
       default:
@@ -908,7 +1094,99 @@ export class GrammarService {
       const proficiency = await this.recalculateProficiency(idUser, exercise.idGrammar, tx);
       return { ...grade, ...review, proficiency };
     });
-    return result;
+
+    const dailyGrammarCompleted = await this.markDailyGrammarTaskIfCompleted(
+      idUser,
+      exercise.idGrammar,
+    );
+
+    return { ...result, dailyGrammarCompleted };
+  }
+
+  private async markDailyGrammarTaskIfCompleted(
+    idUser: string,
+    idGrammar: string,
+  ): Promise<boolean> {
+    try {
+      const studyDay = getStudyDay();
+      const studyDayKey = studyDay.toISOString().split('T')[0];
+      const studyDayUtcStart = new Date(studyDay.getTime() - 7 * 60 * 60 * 1000);
+
+      const totalTopicExercises =
+        typeof this.databaseService.grammarExercise?.count === 'function'
+          ? await this.databaseService.grammarExercise.count({
+              where: { idGrammar },
+            })
+          : 5;
+      const requiredCount = Math.max(1, Math.min(totalTopicExercises || 5, 5));
+
+      const todayAttempts =
+        typeof this.databaseService.userGrammarExerciseResult?.findMany === 'function'
+          ? await this.databaseService.userGrammarExerciseResult.findMany({
+              where: {
+                idUser,
+                attemptedAt: { gte: studyDayUtcStart },
+                exercise: { is: { idGrammar } },
+              },
+              select: { idExercise: true },
+            })
+          : [];
+
+      const distinctToday = new Set(todayAttempts.map((a) => a.idExercise)).size;
+      if (distinctToday < requiredCount) {
+        return false;
+      }
+
+      if (typeof this.databaseService.userDailyTaskCompletion?.upsert === 'function') {
+        await this.databaseService.userDailyTaskCompletion.upsert({
+          where: {
+            idUser_idStudyPlan_taskType_date: {
+              idUser,
+              idStudyPlan: 'current-plan',
+              taskType: 'GRAMMAR',
+              date: studyDay,
+            },
+          },
+          create: {
+            idUser,
+            idStudyPlan: 'current-plan',
+            taskType: 'GRAMMAR',
+            date: studyDay,
+            completed: true,
+            completedAt: new Date(),
+          },
+          update: {
+            completed: true,
+            completedAt: new Date(),
+          },
+        });
+      }
+
+      if (typeof this.cache?.set === 'function') {
+        await this.cache.set(
+          `grammar-daily-pinned:${idUser}:${studyDayKey}`,
+          idGrammar,
+          24 * 60 * 60 * 1000,
+        );
+      }
+
+      if (typeof this.cache?.del === 'function') {
+        await Promise.allSettled([
+          this.cache.del(`weekly:${idUser}:0`),
+          this.cache.del(`weekly:${idUser}:1`),
+          this.cache.del(`plan:${idUser}:default`),
+          this.cache.del(`study-plan:${idUser}:3`),
+          this.cache.del(`study-plan:${idUser}:6`),
+          this.cache.del(`study-plan:${idUser}:12`),
+          this.cache.del(`proficiency:${idUser}`),
+          this.cache.del(`stage-progress:${idUser}`),
+        ]);
+      }
+
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async saveViolation(data: {
@@ -1211,6 +1489,238 @@ export class GrammarService {
 
     return {
       message: 'Grammar removed from category successfully',
+      status: 200,
+    };
+  }
+
+  private async assertTeacherOrAdmin(idUser: string) {
+    const user = await this.databaseService.user.findUnique({
+      where: { idUser },
+    });
+    if (!user || (user.role !== Role.ADMIN && user.role !== Role.GIAOVIEN)) {
+      throw new ForbiddenException(
+        'You do not have permission to manage grammar exercises.',
+      );
+    }
+    return user;
+  }
+
+  private normalizeExerciseContent(
+    type: string,
+    raw: Record<string, unknown>,
+  ): Prisma.InputJsonValue {
+    const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+    const strList = (v: unknown) =>
+      Array.isArray(v)
+        ? Array.from(
+            new Set(
+              v
+                .map((x) => (typeof x === 'string' ? x.trim() : ''))
+                .filter(Boolean),
+            ),
+          )
+        : [];
+    const explanation = str(raw?.explanation);
+    const hint = str(raw?.hint);
+
+    switch (type) {
+      case 'multiple_choice': {
+        const question = str(raw?.question);
+        const options = strList(raw?.options);
+        const correct = Number(raw?.correct);
+        if (!question) {
+          throw new BadRequestException('Câu hỏi trắc nghiệm không được trống.');
+        }
+        if (options.length < 2) {
+          throw new BadRequestException('Trắc nghiệm cần ít nhất 2 lựa chọn.');
+        }
+        if (!Number.isInteger(correct) || correct < 0 || correct >= options.length) {
+          throw new BadRequestException('Chỉ số đáp án đúng không hợp lệ.');
+        }
+        return {
+          question,
+          options,
+          correct,
+          ...(explanation ? { explanation } : {}),
+        };
+      }
+      case 'cloze': {
+        const sentence = str(raw?.sentence);
+        const answer = str(raw?.answer);
+        if (!sentence || !sentence.includes('___')) {
+          throw new BadRequestException(
+            'Câu điền khuyết phải chứa ký hiệu chỗ trống "___".',
+          );
+        }
+        if (!answer) {
+          throw new BadRequestException('Đáp án chỗ trống không được trống.');
+        }
+        const acceptedAnswers = Array.from(
+          new Set([answer, ...strList(raw?.acceptedAnswers)]),
+        );
+        return {
+          sentence,
+          answer,
+          acceptedAnswers,
+          ...(hint ? { hint } : {}),
+          ...(explanation ? { explanation } : {}),
+        };
+      }
+      case 'error_correction': {
+        const wrong = str(raw?.wrong);
+        const correct = str(raw?.correct);
+        if (!wrong || !correct) {
+          throw new BadRequestException(
+            'Cần nhập đủ câu sai và câu đã sửa đúng.',
+          );
+        }
+        if (wrong.toLowerCase() === correct.toLowerCase()) {
+          throw new BadRequestException('Câu sửa đúng phải khác câu sai.');
+        }
+        const acceptedAnswers = Array.from(
+          new Set([correct, ...strList(raw?.acceptedAnswers)]),
+        );
+        return {
+          wrong,
+          correct,
+          acceptedAnswers,
+          ...(hint ? { hint } : {}),
+          ...(explanation ? { explanation } : {}),
+        };
+      }
+      case 'transformation': {
+        const prompt = str(raw?.prompt);
+        const instruction = str(raw?.instruction);
+        const correct = str(raw?.correct);
+        if (!prompt || !instruction || !correct) {
+          throw new BadRequestException(
+            'Cần nhập đủ câu gốc, yêu cầu viết lại và câu đáp án đúng.',
+          );
+        }
+        const acceptedAnswers = Array.from(
+          new Set([correct, ...strList(raw?.acceptedAnswers)]),
+        );
+        return {
+          prompt,
+          instruction,
+          correct,
+          acceptedAnswers,
+          ...(explanation ? { explanation } : {}),
+        };
+      }
+      default:
+        throw new BadRequestException(`Unsupported exercise type: ${type}`);
+    }
+  }
+
+  async getExercisesForTeacher(idGrammar: string, idUser: string) {
+    await this.assertTeacherOrAdmin(idUser);
+    const grammar = await this.databaseService.grammar.findUnique({
+      where: { idGrammar },
+      select: { idGrammar: true, title: true },
+    });
+    if (!grammar) {
+      throw new NotFoundException('Grammar topic not found.');
+    }
+    const exercises = await this.databaseService.grammarExercise.findMany({
+      where: { idGrammar },
+      orderBy: [{ order: 'asc' }, { createdAt: 'asc' }],
+    });
+    return {
+      message: 'Grammar exercises retrieved successfully',
+      data: exercises,
+      status: 200,
+    };
+  }
+
+  async createExercise(
+    idGrammar: string,
+    dto: CreateGrammarExerciseDto,
+    idUser: string,
+  ) {
+    await this.assertTeacherOrAdmin(idUser);
+    const grammar = await this.databaseService.grammar.findUnique({
+      where: { idGrammar },
+      select: { idGrammar: true },
+    });
+    if (!grammar) {
+      throw new NotFoundException('Grammar topic not found.');
+    }
+    const normalizedContent = this.normalizeExerciseContent(
+      dto.type,
+      dto.content,
+    );
+    const existingCount = await this.databaseService.grammarExercise.count({
+      where: { idGrammar },
+    });
+    const created = await this.databaseService.grammarExercise.create({
+      data: {
+        idGrammar,
+        type: dto.type,
+        content: normalizedContent,
+        order: dto.order ?? existingCount,
+      },
+    });
+    return {
+      message: 'Grammar exercise created successfully',
+      data: created,
+      status: 201,
+    };
+  }
+
+  async updateExercise(
+    idExercise: string,
+    dto: UpdateGrammarExerciseDto,
+    idUser: string,
+  ) {
+    await this.assertTeacherOrAdmin(idUser);
+    const existing = await this.databaseService.grammarExercise.findUnique({
+      where: { id: idExercise },
+    });
+    if (!existing) {
+      throw new NotFoundException('Grammar exercise not found.');
+    }
+    const nextType = dto.type ?? existing.type;
+    const nextContent = dto.content
+      ? this.normalizeExerciseContent(nextType, dto.content)
+      : (existing.content as Prisma.InputJsonValue);
+    const updated = await this.databaseService.grammarExercise.update({
+      where: { id: idExercise },
+      data: {
+        type: nextType,
+        content: nextContent,
+        order: dto.order ?? existing.order,
+      },
+    });
+    return {
+      message: 'Grammar exercise updated successfully',
+      data: updated,
+      status: 200,
+    };
+  }
+
+  async deleteExercise(idExercise: string, idUser: string) {
+    await this.assertTeacherOrAdmin(idUser);
+    const existing = await this.databaseService.grammarExercise.findUnique({
+      where: { id: idExercise },
+      select: { id: true },
+    });
+    if (!existing) {
+      throw new NotFoundException('Grammar exercise not found.');
+    }
+    await this.databaseService.$transaction([
+      this.databaseService.userGrammarExerciseResult.deleteMany({
+        where: { idExercise },
+      }),
+      this.databaseService.userGrammarExerciseSR.deleteMany({
+        where: { idExercise },
+      }),
+      this.databaseService.grammarExercise.delete({
+        where: { id: idExercise },
+      }),
+    ]);
+    return {
+      message: 'Grammar exercise deleted successfully',
       status: 200,
     };
   }
