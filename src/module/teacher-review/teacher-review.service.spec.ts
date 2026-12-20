@@ -82,4 +82,65 @@ describe('TeacherReviewService scoring', () => {
       }),
     ).rejects.toThrow();
   });
+
+  it('computes lifetime totals, Vietnam-timezone monthly filter, 6-month trend, and ticket details in getTeacherEarnings', async () => {
+    db.teacherReviewTicket.findMany = jest.fn().mockResolvedValue([
+      {
+        idTicket: 't-dec-1',
+        type: 'WRITING',
+        commissionAmount: 50000,
+        submittedAt: new Date('2026-12-10T08:00:00Z'),
+        updatedAt: new Date('2026-12-10T08:00:00Z'),
+        createdAt: new Date('2026-12-09T08:00:00Z'),
+        aiBandScore: 6.5,
+        teacherBandScore: 7.0,
+        testResult: { test: { title: 'Cambridge 18 Writing' }, user: { nameUser: 'An' } },
+      },
+      {
+        // UTC Nov 30 18:00 = Vietnam Dec 1 01:00 -> belongs to 2026-12!
+        idTicket: 't-dec-2',
+        type: 'SPEAKING',
+        commissionAmount: null, // fallback to commissionRates.speaking (50000 in mock)
+        submittedAt: new Date('2026-11-30T18:00:00Z'),
+        updatedAt: new Date('2026-11-30T18:00:00Z'),
+        createdAt: new Date('2026-11-30T17:00:00Z'),
+        aiBandScore: 6.0,
+        teacherBandScore: 6.5,
+        testResult: { test: { title: 'Speaking Part 2' }, user: { nameUser: 'Binh' } },
+      },
+      {
+        idTicket: 't-nov-1',
+        type: 'WRITING',
+        commissionAmount: 50000,
+        submittedAt: new Date('2026-11-15T05:00:00Z'),
+        updatedAt: new Date('2026-11-15T05:00:00Z'),
+        createdAt: new Date('2026-11-14T05:00:00Z'),
+        aiBandScore: 5.5,
+        teacherBandScore: 6.0,
+        testResult: { test: { title: 'Writing Task 1' }, user: { nameUser: 'Chi' } },
+      },
+    ]);
+
+    const res = await service.getTeacherEarnings(idTeacher, '2026-12');
+    expect(res.status).toBe(200);
+    expect(res.data.totalEarnings).toBe(150000);
+    expect(res.data.completedCount).toBe(3);
+    expect(res.data.selectedMonth).toBe('2026-12');
+    expect(res.data.selectedMonthStats).toMatchObject({
+      month: '2026-12',
+      earnings: 100000,
+      completedCount: 2,
+      writingCount: 1,
+      speakingCount: 1,
+    });
+    expect(res.data.monthTickets).toHaveLength(2);
+    expect(res.data.monthTickets[0]).toMatchObject({
+      idTicket: 't-dec-1',
+      studentName: 'An',
+      commissionAmount: 50000,
+    });
+    expect(res.data.monthlyTrend).toHaveLength(6);
+    expect(res.data.availableMonths).toContain('2026-11');
+    expect(res.data.availableMonths).toContain('2026-12');
+  });
 });
