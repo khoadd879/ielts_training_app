@@ -15,6 +15,7 @@ import { RabbitMQService } from 'src/rabbitmq/rabbitmq.service';
 @Injectable()
 export class UserWritingSubmissionService {
   private readonly logger = new Logger(UserWritingSubmissionService.name);
+  private pollingInFlight = false;
 
   constructor(
     private readonly databaseService: DatabaseService,
@@ -23,11 +24,30 @@ export class UserWritingSubmissionService {
 
   @Interval(15_000)
   async dispatchPendingWritingGrading(): Promise<void> {
-    await this.dispatchWritingGrading();
+    if (this.pollingInFlight) return;
+    this.pollingInFlight = true;
+    try {
+      await this.dispatchWritingGrading();
+    } finally {
+      this.pollingInFlight = false;
+    }
   }
 
   async dispatchWritingGrading(idTestResult?: string, submissionId?: string): Promise<void> {
     try {
+      // Lightweight pre-check avoids opening interactive Prisma transactions every 15s on idle Neon DB
+      if (this.databaseService.userWritingSubmission?.findFirst) {
+        const hasPending = await this.databaseService.userWritingSubmission.findFirst({
+          where: {
+            gradingDispatchPending: true,
+            ...(idTestResult ? { idTestResult } : {}),
+            ...(submissionId ? { idWritingSubmission: submissionId } : {}),
+          },
+          select: { idWritingSubmission: true },
+        });
+        if (!hasPending) return;
+      }
+
       for (let dispatched = 0; dispatched < 20; dispatched++) {
         if (!(await this.dispatchNextWritingGrading(idTestResult, submissionId))) return;
       }
@@ -71,7 +91,7 @@ export class UserWritingSubmissionService {
         data: { gradingDispatchPending: false },
       });
       return true;
-    });
+    }, { maxWait: 10_000, timeout: 15_000 });
   }
 
   //Tạo submission + publish to queue để AI chấm điểm bất đồng bộ

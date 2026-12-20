@@ -15,6 +15,7 @@ import { RabbitMQService } from 'src/rabbitmq/rabbitmq.service';
 @Injectable()
 export class UserSpeakingSubmissionService {
   private readonly logger = new Logger(UserSpeakingSubmissionService.name);
+  private pollingInFlight = false;
 
   constructor(
     private readonly cloudinaryService: CloudinaryService,
@@ -28,11 +29,30 @@ export class UserSpeakingSubmissionService {
 
   @Interval(15_000)
   async dispatchPendingSpeakingGrading(): Promise<void> {
-    await this.dispatchSpeakingGrading();
+    if (this.pollingInFlight) return;
+    this.pollingInFlight = true;
+    try {
+      await this.dispatchSpeakingGrading();
+    } finally {
+      this.pollingInFlight = false;
+    }
   }
 
   async dispatchSpeakingGrading(idTestResult?: string, idSpeakingSubmission?: string): Promise<void> {
     try {
+      // Lightweight pre-check avoids opening interactive Prisma transactions every 15s on idle Neon DB
+      if (this.databaseService.userSpeakingSubmission?.findFirst) {
+        const hasPending = await this.databaseService.userSpeakingSubmission.findFirst({
+          where: {
+            gradingDispatchPending: true,
+            ...(idTestResult ? { idTestResult } : {}),
+            ...(idSpeakingSubmission ? { idSpeakingSubmission } : {}),
+          },
+          select: { idSpeakingSubmission: true },
+        });
+        if (!hasPending) return;
+      }
+
       for (let dispatched = 0; dispatched < 20; dispatched++) {
         if (!(await this.dispatchNextSpeakingGrading(idTestResult, idSpeakingSubmission))) return;
       }
@@ -88,7 +108,7 @@ export class UserSpeakingSubmissionService {
         data: { gradingDispatchPending: false },
       });
       return true;
-    });
+    }, { maxWait: 10_000, timeout: 15_000 });
   }
 
   async create(dto: CreateUserSpeakingSubmissionDto, file?: Express.Multer.File) {

@@ -35,4 +35,18 @@ describe('Speaking grading dispatch', () => {
     }));
     expect(update).toHaveBeenCalledTimes(1);
   });
+
+  it('skips opening an interactive transaction when no pending speaking submissions exist', async () => {
+    const $transaction = jest.fn();
+    const findFirst = jest.fn().mockResolvedValue(null);
+    const service = new UserSpeakingSubmissionService(
+      {} as never,
+      { userSpeakingSubmission: { findFirst }, $transaction } as never,
+      { publishGradingSpeakConfirmed: jest.fn() } as never,
+    );
+
+    await service.dispatchPendingSpeakingGrading();
+    expect(findFirst).toHaveBeenCalledTimes(1);
+    expect($transaction).not.toHaveBeenCalled();
+  });
 });

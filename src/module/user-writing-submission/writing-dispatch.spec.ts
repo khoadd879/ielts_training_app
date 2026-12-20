@@ -59,3 +59,16 @@ it('keeps final grading pending during a broker outage and clears it after confi
   });
   expect(pending).toBe(false);
 });
+
+it('skips opening an interactive transaction when no pending writing submissions exist', async () => {
+  const $transaction = jest.fn();
+  const findFirst = jest.fn().mockResolvedValue(null);
+  const service = new UserWritingSubmissionService(
+    { userWritingSubmission: { findFirst }, $transaction } as unknown as DatabaseService,
+    { publishGradingWriteConfirmed: jest.fn() } as unknown as RabbitMQService,
+  );
+
+  await service.dispatchPendingWritingGrading();
+  expect(findFirst).toHaveBeenCalledTimes(1);
+  expect($transaction).not.toHaveBeenCalled();
+});
