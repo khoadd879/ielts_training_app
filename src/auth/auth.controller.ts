@@ -118,12 +118,19 @@ export class AuthController {
   async googleCallback(@Req() req, @Res() res) {
     const data = await this.authService.login(req.user);
 
-    const token = data.data.access_token;
-    const user = encodeURIComponent(JSON.stringify(data.data.user));
-    const frontendUrl =
-      this.configService.get<string>('FRONTEND_URL') || 'http://localhost:3001';
+    const frontendUrl = (
+      this.configService.get<string>('FRONTEND_URL') || 'http://localhost:2999'
+    ).replace(/\/+$/, '');
 
-    return res.redirect(`${frontendUrl}/login?token=${token}&user=${user}`);
+    const params = new URLSearchParams({
+      token: data.data.access_token,
+      user: JSON.stringify(data.data.user),
+    });
+    if (data.data.refresh_token) {
+      params.set('refreshToken', data.data.refresh_token);
+    }
+
+    return res.redirect(`${frontendUrl}/login?${params.toString()}`);
   }
 
   @Post('reset-token')

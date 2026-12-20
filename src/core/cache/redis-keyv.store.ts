@@ -129,5 +129,19 @@ export function createRedisKeyvStore(): Keyv {
   return new Keyv({
     store: adapter,
     useKeyPrefix: false,
+    deserialize: (raw: string) => {
+      const parsed = JSON.parse(raw);
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        'value' in parsed &&
+        'expires' in parsed
+      ) {
+        return parsed;
+      }
+      // Support raw JSON written directly to Redis by external AI workers (e.g. moderation-worker).
+      return { value: parsed, expires: null };
+    },
   });
 }

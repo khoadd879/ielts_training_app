@@ -138,6 +138,7 @@ async function main() {
   }
 
   const { conn, channel } = await setupRabbitMQ(RABBITMQ_URL);
+  setRabbitMQStatus(true);
   console.log('✅ Connected to RabbitMQ');
 
   conn.on('ready', () => setRabbitMQStatus(true));
