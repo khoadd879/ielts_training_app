@@ -4,6 +4,11 @@ import * as XLSX from 'xlsx';
 import { DatabaseService } from '../../database/database.service';
 import { CreateVocabSeedDto } from './dto/create-vocab-seed.dto';
 import { UpdateVocabSeedDto } from './dto/update-vocab-seed.dto';
+import {
+  cleanTextField,
+  sanitizeVocabSeedDto,
+  validateVocabSeedFields,
+} from './vocab-seed-validator';
 
 export interface ListVocabSeedParams {
   page?: number;
@@ -26,11 +31,12 @@ export class VocabPoolService {
   constructor(private readonly db: DatabaseService) {}
 
   async createSeed(dto: CreateVocabSeedDto) {
+    const cleanDto = sanitizeVocabSeedDto(dto);
     try {
-      return await this.db.vocabSeed.create({ data: dto });
+      return await this.db.vocabSeed.create({ data: cleanDto });
     } catch (e) {
       if ((e as Prisma.PrismaClientKnownRequestError)?.code === 'P2002') {
-        throw new ConflictException(`VocabSeed exists: (${dto.word}, ${dto.VocabType})`);
+        throw new ConflictException(`VocabSeed exists: (${cleanDto.word}, ${cleanDto.VocabType})`);
       }
       throw e;
     }
@@ -60,8 +66,9 @@ export class VocabPoolService {
   }
 
   async updateSeed(idSeed: string, dto: UpdateVocabSeedDto) {
+    const cleanDto = sanitizeVocabSeedDto(dto);
     try {
-      return await this.db.vocabSeed.update({ where: { idSeed }, data: dto });
+      return await this.db.vocabSeed.update({ where: { idSeed }, data: cleanDto });
     } catch (e) {
       if ((e as Prisma.PrismaClientKnownRequestError)?.code === 'P2025') {
         throw new NotFoundException(`VocabSeed not found: ${idSeed}`);
@@ -130,21 +137,29 @@ export class VocabPoolService {
       const raw = rows[i];
 
       // Flexible column name matching (case-insensitive & Vietnamese aliases)
-      const word = String(
-        raw.word ?? raw.Word ?? raw['Từ'] ?? raw['Từ vựng'] ?? raw['Vocabulary'] ?? '',
-      ).trim();
+      const word = cleanTextField(
+        String(
+          raw.word ?? raw.Word ?? raw['Từ'] ?? raw['Từ vựng'] ?? raw['Vocabulary'] ?? '',
+        ),
+      );
       const typeRaw = String(
         raw.type ?? raw.Type ?? raw.VocabType ?? raw['Loại từ'] ?? raw['Từ loại'] ?? '',
       ).trim();
-      const meaning = String(
-        raw.meaning ?? raw.Meaning ?? raw['Nghĩa'] ?? raw['Định nghĩa'] ?? raw['Ý nghĩa'] ?? '',
-      ).trim();
-      const phonetic = String(
-        raw.phonetic ?? raw.Phonetic ?? raw['Phiên âm'] ?? raw.ipa ?? raw.IPA ?? '',
-      ).trim();
-      const example = String(
-        raw.example ?? raw.Example ?? raw['Ví dụ'] ?? raw['Ngữ cảnh'] ?? '',
-      ).trim();
+      const meaning = cleanTextField(
+        String(
+          raw.meaning ?? raw.Meaning ?? raw['Nghĩa'] ?? raw['Định nghĩa'] ?? raw['Ý nghĩa'] ?? '',
+        ),
+      );
+      const phonetic = cleanTextField(
+        String(
+          raw.phonetic ?? raw.Phonetic ?? raw['Phiên âm'] ?? raw.ipa ?? raw.IPA ?? '',
+        ),
+      );
+      const example = cleanTextField(
+        String(
+          raw.example ?? raw.Example ?? raw['Ví dụ'] ?? raw['Ngữ cảnh'] ?? '',
+        ),
+      );
       const tierRaw = raw.tier ?? raw.Tier ?? raw['Cấp độ'] ?? raw.level ?? raw.Level;
 
       if (!word) {
@@ -154,6 +169,18 @@ export class VocabPoolService {
       }
       if (!meaning) {
         errors.push({ row: rowNum, word, error: 'Thiếu định nghĩa/nghĩa (Meaning)' });
+        skipped++;
+        continue;
+      }
+
+      const qualityError = validateVocabSeedFields({
+        word,
+        meaning,
+        phonetic: phonetic || null,
+        example: example || null,
+      });
+      if (qualityError) {
+        errors.push({ row: rowNum, word, error: qualityError });
         skipped++;
         continue;
       }

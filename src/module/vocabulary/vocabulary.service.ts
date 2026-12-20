@@ -6,9 +6,10 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Prisma, ProficiencyLevel } from '@prisma/client';
+import { Level, Prisma, ProficiencyLevel } from '@prisma/client';
 import { CreateVocabularyDto } from './dto/create-vocabulary.dto';
 import { UpdateVocabularyDto } from './dto/update-vocabulary.dto';
 import { SubmitReviewDto, GetDueReviewDto, GetTierRecommendationDto } from './dto/review.dto';
@@ -16,6 +17,9 @@ import { CompleteDailyVocabDto, VocabAnswerDto, GetDailyVocabDto } from './dto/v
 import { GetDailySessionDto } from './dto/get-daily-session.dto';
 import { DatabaseService } from 'src/database/database.service';
 import { RabbitMQService } from 'src/rabbitmq/rabbitmq.service';
+import { StreakService } from 'src/module/streak-service/streak-service.service';
+import { getStudyDay } from 'src/core/utils/study-day.util';
+import { updateXpToNext } from 'src/core/utils/xp.util';
 import { GoogleGenAI } from '@google/genai';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import type { Cache } from '@nestjs/cache-manager';
@@ -28,10 +32,80 @@ export interface VocabCacheEntry {
   meaning: string | null;
   example: string | null;
   loaiTuVung: string | null;
+  VocabType?: string | null;
   level: string | null;
 }
 
+const VALID_VOCAB_TYPES = new Set([
+  'NOUN',
+  'VERB',
+  'ADJECTIVE',
+  'ADVERB',
+  'PHRASE',
+  'IDIOM',
+  'PREPOSITION',
+  'CONJUNCTION',
+  'INTERJECTION',
+]);
+
+function normalizeSuggestedVocabType(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const upper = raw.trim().toUpperCase();
+  if (!upper) return null;
+  if (VALID_VOCAB_TYPES.has(upper)) return upper;
+  if (upper === 'ADJ' || upper.startsWith('ADJECT')) return 'ADJECTIVE';
+  if (upper === 'ADV' || upper.startsWith('ADVERB')) return 'ADVERB';
+  if (upper === 'N' || upper.startsWith('NOUN')) return 'NOUN';
+  if (upper === 'V' || upper.startsWith('VERB')) return 'VERB';
+  if (upper === 'PREP' || upper.startsWith('PREPOS')) return 'PREPOSITION';
+  if (upper === 'CONJ' || upper.startsWith('CONJUN')) return 'CONJUNCTION';
+  if (upper.startsWith('PHRAS')) return 'PHRASE';
+  if (upper.startsWith('IDIOM')) return 'IDIOM';
+  return null;
+}
+
+function normalizeSuggestedLevel(raw: unknown, tier?: number | null): 'Low' | 'Mid' | 'High' | null {
+  if (typeof raw === 'string') {
+    const upper = raw.trim().toUpperCase();
+    if (upper === 'LOW' || upper === 'A1' || upper === 'A2') return 'Low';
+    if (upper === 'MID' || upper === 'MEDIUM' || upper === 'B1' || upper === 'B2') return 'Mid';
+    if (upper === 'HIGH' || upper === 'C1' || upper === 'C2') return 'High';
+  }
+  if (tier === 1) return 'Low';
+  if (tier === 2) return 'Mid';
+  if (tier === 3) return 'High';
+  return null;
+}
+
+function normalizeVocabSuggestion(
+  entry: Partial<VocabCacheEntry> & { word: string; tier?: number | null },
+): VocabCacheEntry {
+  const vocabType = normalizeSuggestedVocabType(entry.VocabType ?? entry.loaiTuVung);
+  const level = normalizeSuggestedLevel(entry.level, entry.tier);
+  return {
+    word: entry.word,
+    phonetic: entry.phonetic ?? null,
+    meaning: entry.meaning ?? null,
+    example: entry.example ?? null,
+    loaiTuVung: vocabType,
+    VocabType: vocabType,
+    level,
+  };
+}
+
 const VOCAB_CACHE_TTL = 24 * 60 * 60 * 1000; // 24 hours
+export const DAILY_VOCAB_MIN_WORDS = 5;
+export const DAILY_VOCAB_MIN_ACCURACY = 60;
+export const DAILY_VOCAB_XP_REWARD = 20;
+
+export interface DailyVocabAttemptState {
+  attempted: boolean;
+  accuracy: number;
+  correct: number;
+  total: number;
+  passed: boolean;
+  updatedAt: string;
+}
 
 interface SM2Result {
   repetitions: number;
@@ -59,6 +133,7 @@ export class VocabularyService {
     private readonly configService: ConfigService,
     private readonly rabbitMQService: RabbitMQService,
     @Inject(CACHE_MANAGER) private readonly cache: Cache,
+    @Optional() private readonly streakService?: StreakService,
   ) {
     const apiKey = this.configService.get<string>('GEMINI_API_KEY');
     if (apiKey) {
@@ -449,23 +524,55 @@ export class VocabularyService {
     return { message: 'Vocabulary added to topic successfully', data, status: 200 };
   }
 
-  async suggest(word: string): Promise<{
-    word: string;
-    phonetic: string | null;
-    meaning: string | null;
-    example: string | null;
-  }> {
+  private async lookupVocabWithGemini(word: string): Promise<VocabCacheEntry | null> {
+    if (!this.ai) return null;
+    const models = ['gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-flash-lite-latest'];
+    const prompt = `Provide an accurate IELTS Academic dictionary entry in JSON for the English word or phrase "${word}".
+Return ONLY a JSON object with these exact keys:
+{
+  "phonetic": "<British IPA wrapped in slashes, e.g. /səˈsteɪnəbl/>",
+  "meaning": "<concise, natural Vietnamese meaning>",
+  "example": "<one natural IELTS Academic English sentence containing the word>",
+  "VocabType": "<one of: NOUN, VERB, ADJECTIVE, ADVERB, PHRASE, IDIOM, PREPOSITION, CONJUNCTION, INTERJECTION>",
+  "level": "<one of: Low, Mid, High>"
+}`;
+
+    for (const model of models) {
+      try {
+        const resp = await this.ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: { responseMimeType: 'application/json' },
+        });
+        const raw = resp.text?.trim() ?? '';
+        const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/g, '').trim();
+        const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+        const meaning = typeof parsed.meaning === 'string' ? parsed.meaning.trim() : '';
+        if (!meaning) continue;
+
+        return normalizeVocabSuggestion({
+          word,
+          phonetic: typeof parsed.phonetic === 'string' ? parsed.phonetic.trim() : null,
+          meaning,
+          example: typeof parsed.example === 'string' ? parsed.example.trim() : null,
+          VocabType: typeof parsed.VocabType === 'string' ? parsed.VocabType : null,
+          loaiTuVung: typeof parsed.loaiTuVung === 'string' ? parsed.loaiTuVung : null,
+          level: typeof parsed.level === 'string' ? parsed.level : null,
+        });
+      } catch (err) {
+        this.logger.warn(`Gemini vocab suggest failed on ${model} for "${word}": ${(err as Error).message}`);
+      }
+    }
+    return null;
+  }
+
+  async suggest(word: string): Promise<VocabCacheEntry> {
     const lowerWord = word.toLowerCase().trim();
     const cacheKey = `${this.cachePrefix}${lowerWord}`;
     const cached = await this.cache.get<VocabCacheEntry>(cacheKey);
     if (cached) {
       this.logger.debug(`Cache hit for "${lowerWord}"`);
-      return {
-        word: cached.word,
-        phonetic: cached.phonetic,
-        meaning: cached.meaning,
-        example: cached.example,
-      };
+      return normalizeVocabSuggestion(cached);
     }
     throw new HttpException(
       { message: 'Use POST /vocabulary/suggest for fresh lookups', status: 410 },
@@ -484,7 +591,35 @@ export class VocabularyService {
     const cached = await this.cache.get<VocabCacheEntry>(cacheKey);
     if (cached) {
       this.logger.debug(`Async suggest cache hit for "${lowerWord}"`);
-      return { status: 200, data: cached };
+      return { status: 200, data: normalizeVocabSuggestion(cached) };
+    }
+
+    // Check curated VocabSeed pool first for instant, verified IELTS suggestions
+    if (typeof this.databaseService.vocabSeed?.findFirst === 'function') {
+      const seed = await this.databaseService.vocabSeed.findFirst({
+        where: { word: { equals: lowerWord, mode: 'insensitive' } },
+      });
+      if (seed) {
+        const entry = normalizeVocabSuggestion({
+          word: seed.word,
+          phonetic: seed.phonetic ?? (seed.ipa ? `/${seed.ipa.replace(/^\/|\/$/g, '')}/` : null),
+          meaning: seed.meaning,
+          example: seed.example ?? null,
+          VocabType: seed.VocabType,
+          tier: seed.tier,
+        });
+        await this.cache.set(cacheKey, entry, VOCAB_CACHE_TTL);
+        return { status: 200, data: entry };
+      }
+    }
+
+    // Direct Gemini lookup when GEMINI_API_KEY is configured (no RabbitMQ worker dependency)
+    if (this.ai) {
+      const aiEntry = await this.lookupVocabWithGemini(lowerWord);
+      if (aiEntry) {
+        await this.cache.set(cacheKey, aiEntry, VOCAB_CACHE_TTL);
+        return { status: 200, data: aiEntry };
+      }
     }
 
     const existingJob = await this.cache.get<string>(`vocab-job-active:${lowerWord}`);
@@ -494,7 +629,7 @@ export class VocabularyService {
 
     const jobId = uuidv4();
     await this.cache.set(`vocab-job-active:${lowerWord}`, jobId, 300_000);
-    const requestedByUserId = req?.user?.idUser ?? null;
+    const requestedByUserId = req?.user?.userId ?? req?.user?.idUser ?? null;
     await this.rabbitMQService.publishVocabSuggest({
       jobId,
       word: lowerWord,
@@ -514,7 +649,7 @@ export class VocabularyService {
 
     const jobKey = `vocab-job:${lowerWord}:${jobId}`;
     const result = await this.cache.get<VocabCacheEntry>(jobKey);
-    if (result) return { status: 200, data: result };
+    if (result) return { status: 200, data: normalizeVocabSuggestion(result) };
 
     const activeJob = await this.cache.get<string>(`vocab-job-active:${lowerWord}`);
     if (activeJob === jobId) return { status: 202, message: 'Still processing' };
@@ -624,34 +759,37 @@ export class VocabularyService {
         });
       }
 
-      // Simplified SM-2 for binary isCorrect
-      let easinessFactor = mastery.easinessFactor;
-      let interval = mastery.interval;
-      if (isCorrect) {
-        easinessFactor = Math.min(2.5, easinessFactor + 0.1);
-        interval = Math.round(interval * easinessFactor);
-        correctCount++;
-      } else {
-        easinessFactor = Math.max(1.3, easinessFactor - 0.2);
-        interval = 1;
-        incorrectCount++;
-      }
+      // True SM-2 (Woźniak 1987): wrong answer resets repetitions=0, interval=1, status=WEAK
+      const quality = isCorrect ? 5 : 1;
+      const sm2Result = this.sm2(
+        quality,
+        mastery.timesReviewed ?? 0,
+        mastery.easinessFactor ?? 2.5,
+        mastery.interval ?? 1,
+      );
+      if (isCorrect) correctCount++;
+      else incorrectCount++;
 
       let status: ProficiencyLevel = mastery.status;
-      if (interval >= 21) status = ProficiencyLevel.MASTERED;
-      else if (interval >= 7) status = ProficiencyLevel.STRONG;
-      else if (interval >= 1) status = ProficiencyLevel.MEDIUM;
-      else status = ProficiencyLevel.WEAK;
+      if (quality < 3) {
+        status = ProficiencyLevel.WEAK;
+      } else if (sm2Result.repetitions >= 5 && sm2Result.easiness >= 2.5) {
+        status = ProficiencyLevel.MASTERED;
+      } else if (sm2Result.repetitions >= 2) {
+        status = ProficiencyLevel.STRONG;
+      } else {
+        status = ProficiencyLevel.MEDIUM;
+      }
 
       const nextReviewAt = new Date();
-      nextReviewAt.setDate(nextReviewAt.getDate() + interval);
+      nextReviewAt.setDate(nextReviewAt.getDate() + sm2Result.interval);
 
       mastery = await this.databaseService.vocabMastery.update({
         where: { idVocab: userVocab.idVocab },
         data: {
-          timesReviewed: mastery.timesReviewed + 1,
-          easinessFactor,
-          interval,
+          timesReviewed: sm2Result.repetitions,
+          easinessFactor: sm2Result.easiness,
+          interval: sm2Result.interval,
           nextReviewAt,
           status,
         },
@@ -670,8 +808,128 @@ export class VocabularyService {
       });
     }
 
+    const total = answers.length;
+    const accuracy = total > 0 ? Math.round((correctCount / total) * 100) : 0;
+    const passed = total >= DAILY_VOCAB_MIN_WORDS && accuracy >= DAILY_VOCAB_MIN_ACCURACY;
+    const studyDay = getStudyDay();
+    const dateKey = studyDay.toISOString().slice(0, 10);
+    const attemptCacheKey = `daily-vocab-attempt:${idUser}:${dateKey}`;
+    const rewardCacheKey = `daily-vocab-rewarded:${idUser}:${dateKey}`;
+
+    let rewardedXp = 0;
+
+    try {
+      const prevAttempt = await this.cache.get<DailyVocabAttemptState>(attemptCacheKey);
+      const mergedPassed = Boolean(prevAttempt?.passed || passed);
+      await this.cache.set(
+        attemptCacheKey,
+        {
+          attempted: true,
+          accuracy,
+          correct: correctCount,
+          total,
+          passed: mergedPassed,
+          updatedAt: new Date().toISOString(),
+        } satisfies DailyVocabAttemptState,
+        VOCAB_CACHE_TTL,
+      );
+    } catch (error) {
+      this.logger.warn(`Failed to cache daily vocab attempt for ${idUser}: ${(error as Error).message}`);
+    }
+
+    if (passed) {
+      // 1. Mark Study Planner VOCABULARY task complete for today
+      try {
+        await this.databaseService.userDailyTaskCompletion.upsert({
+          where: {
+            idUser_idStudyPlan_taskType_date: {
+              idUser,
+              idStudyPlan: 'current-plan',
+              taskType: 'VOCABULARY',
+              date: studyDay,
+            },
+          },
+          create: {
+            idUser,
+            idStudyPlan: 'current-plan',
+            taskType: 'VOCABULARY',
+            date: studyDay,
+            completed: true,
+            completedAt: new Date(),
+          },
+          update: {
+            completed: true,
+            completedAt: new Date(),
+          },
+        });
+        await Promise.allSettled([
+          this.cache.del(`weekly:${idUser}:0`),
+          this.cache.del(`weekly:${idUser}:1`),
+          this.cache.del(`plan:${idUser}:default`),
+          this.cache.del(`study-plan:${idUser}:3`),
+          this.cache.del(`study-plan:${idUser}:6`),
+          this.cache.del(`study-plan:${idUser}:12`),
+          this.cache.del(`proficiency:${idUser}`),
+          this.cache.del(`stage-progress:${idUser}`),
+        ]);
+      } catch (error) {
+        this.logger.warn(`Failed to mark VOCABULARY daily task for ${idUser}: ${(error as Error).message}`);
+      }
+
+      // 2. Update study streak (best-effort)
+      try {
+        await this.streakService?.updateStreak(idUser);
+      } catch (error) {
+        this.logger.warn(`Failed to update streak after daily vocab for ${idUser}: ${(error as Error).message}`);
+      }
+
+      // 3. Award XP at most once per Vietnam study day
+      try {
+        const alreadyRewarded = await this.cache.get<boolean>(rewardCacheKey);
+        if (!alreadyRewarded) {
+          const currentUser = await this.databaseService.user.findUnique({
+            where: { idUser },
+            select: { xp: true, level: true, xpToNext: true },
+          });
+          if (currentUser) {
+            const levelOrder: Level[] = [Level.Low, Level.Mid, Level.High, Level.Great];
+            let newXp = (currentUser.xp ?? 0) + DAILY_VOCAB_XP_REWARD;
+            let currentLevel: Level = currentUser.level ?? Level.Low;
+            let xpToNext = currentUser.xpToNext ?? updateXpToNext(currentLevel);
+
+            let idx = levelOrder.indexOf(currentLevel);
+            while (idx >= 0 && idx < levelOrder.length - 1 && newXp >= xpToNext) {
+              newXp -= xpToNext;
+              idx += 1;
+              currentLevel = levelOrder[idx];
+              xpToNext = updateXpToNext(currentLevel);
+            }
+
+            await this.databaseService.user.update({
+              where: { idUser },
+              data: { xp: newXp, level: currentLevel, xpToNext },
+            });
+            rewardedXp = DAILY_VOCAB_XP_REWARD;
+            await this.cache.set(rewardCacheKey, true, VOCAB_CACHE_TTL);
+          }
+        }
+      } catch (error) {
+        this.logger.warn(`Failed to award XP after daily vocab for ${idUser}: ${(error as Error).message}`);
+      }
+    }
+
     return {
-      summary: { total: answers.length, correct: correctCount, incorrect: incorrectCount },
+      summary: {
+        total,
+        correct: correctCount,
+        incorrect: incorrectCount,
+        accuracy,
+        passed,
+        minAccuracy: DAILY_VOCAB_MIN_ACCURACY,
+        minWords: DAILY_VOCAB_MIN_WORDS,
+      },
+      dailyTaskCompleted: passed,
+      rewardedXp,
       results,
     };
   }

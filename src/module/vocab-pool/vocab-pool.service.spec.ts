@@ -135,5 +135,26 @@ describe('VocabPoolService', () => {
       expect(result.imported).toBe(5);
       expect(result.errors.length).toBe(0);
     });
+
+    it('rejects shifted/corrupted rows during bulkImport', async () => {
+      const XLSX = require('xlsx');
+      const ws = XLSX.utils.json_to_sheet([
+        { Word: '/liːp/', Type: 'NOUN', Meaning: '/flæp/', Phonetic: 'nhảy vọt' },
+        { Word: 'vỗ (cánh)', Type: 'NOUN', Meaning: 'sự đáp', Phonetic: 'controlled descent' },
+        { Word: 'resilient', Type: 'ADJECTIVE', Meaning: 'kiên cường', Phonetic: '/rɪˈzɪliənt/' },
+      ]);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
+      const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+
+      db.vocabSeed.findUnique.mockResolvedValue(null);
+      db.vocabSeed.create.mockResolvedValue({ idSeed: 'clean-id' });
+
+      const result = await service.bulkImport(buffer);
+      expect(result.total).toBe(3);
+      expect(result.imported).toBe(1);
+      expect(result.skipped).toBe(2);
+      expect(result.errors).toHaveLength(2);
+    });
   });
 });
