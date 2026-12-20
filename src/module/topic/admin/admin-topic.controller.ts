@@ -43,6 +43,7 @@ export class AdminTopicController {
   constructor(private readonly service: AdminTopicService) {}
 
   @Get()
+  @Roles(Role.ADMIN, Role.GIAOVIEN)
   list() {
     return this.service.listAll();
   }

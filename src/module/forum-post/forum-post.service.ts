@@ -42,6 +42,7 @@ export class ForumPostService {
   ) {}
 
   async existingUser(idUser: string) {
+    if (!idUser) throw new BadRequestException('User ID is required');
     const existingUser = await this.databaseService.user.findUnique({
       where: { idUser },
     });

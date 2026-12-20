@@ -1,6 +1,8 @@
+import { BadRequestException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import { ForumPostService } from './forum-post.service';
+import { ForumPostController } from './forum-post.controller';
 import { DatabaseService } from '../../database/database.service';
 import { CloudinaryService } from '../../cloudinary/cloudinary.service';
 import { SystemConfigService } from '../system-config/system-config.service';
@@ -153,5 +155,27 @@ describe('ForumPostService.createForumPost — sync AI moderation', () => {
     );
     expect(result.moderationStatus).toBe('needs_review');
     expect(result.status).toBe(201);
+  });
+
+  it('throws BadRequestException when removeForumPost receives empty idUser without calling Prisma', async () => {
+    await expect(service.removeForumPost('post-1', '')).rejects.toThrow(
+      BadRequestException,
+    );
+    expect(mockDb.user.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('ForumPostController.remove falls back to authenticated req.user.userId when body idUser is omitted', async () => {
+    const removeMock = jest
+      .spyOn(service, 'removeForumPost')
+      .mockResolvedValueOnce({ message: 'Forum post deleted successfully', status: 200 });
+    const controller = new ForumPostController(service);
+
+    await controller.remove(
+      'post-1',
+      { user: { userId: 'jwt-user-1' } } as any,
+      undefined,
+    );
+
+    expect(removeMock).toHaveBeenCalledWith('post-1', 'jwt-user-1');
   });
 });

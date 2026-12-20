@@ -134,9 +134,12 @@ export class ForumPostController {
   @Delete('delete-forum-post/:idForumPost')
   remove(
     @Param('idForumPost') idForumPost: string,
-    @Body('idUser') idUser: string,
+    @Req() req: Request,
+    @Body('idUser') idUser?: string,
   ) {
-    return this.forumPostService.removeForumPost(idForumPost, idUser);
+    const reqUser = req.user as { userId?: string; idUser?: string } | undefined;
+    const effectiveUserId = reqUser?.userId ?? reqUser?.idUser ?? idUser ?? '';
+    return this.forumPostService.removeForumPost(idForumPost, effectiveUserId);
   }
 
   @Delete('moderator-delete-forum-post/:idForumPost/:idUser')

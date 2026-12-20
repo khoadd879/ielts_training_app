@@ -24,12 +24,12 @@ describe('UsersController', () => {
   });
 
   describe('findAll RBAC metadata', () => {
-    it('allows ADMIN and GIAOVIEN on GET /users/get-all', () => {
+    it('allows only ADMIN on GET /users/get-all (blocks GIAOVIEN)', () => {
       const roles = Reflect.getMetadata(
         ROLES_KEY,
         UsersController.prototype.findAll,
       );
-      expect(roles).toEqual([Role.ADMIN, Role.GIAOVIEN]);
+      expect(roles).toEqual([Role.ADMIN]);
     });
   });
 

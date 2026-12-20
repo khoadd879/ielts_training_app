@@ -59,7 +59,7 @@ export class UsersController {
   }
 
   @Get('get-all')
-  @Roles(Role.ADMIN, Role.GIAOVIEN)
+  @Roles(Role.ADMIN)
   findAll(@Query() pagination: PaginationDto) {
     return this.usersService.findAll(pagination);
   }
