@@ -32,7 +32,8 @@
  * =============================================================================
  */
 
-import { PrismaClient, QuestionType, TestType, WritingTaskType, SpeakingPartType, Level } from '@prisma/client'
+import { PrismaClient, QuestionType, TestApprovalStatus, TestType, WritingTaskType, SpeakingPartType, Level } from '@prisma/client'
+import * as bcrypt from 'bcrypt'
 import { Prisma } from '@prisma/client'
 import {
   GRAMMAR_CATEGORIES_SEED,
@@ -893,18 +894,33 @@ async function main() {
   // --------------------------------------------------------------------------
   // SEED USER — owner of all seeded tests
   // --------------------------------------------------------------------------
+  const adminPasswordHash = await bcrypt.hash('Admin@123456', 10)
   const seedUser = await prisma.user.upsert({
     where: { email: 'seed@ielts.dev' },
     update: {},
     create: {
       email: 'seed@ielts.dev',
-      password: '$2b$10$PLACEHOLDER_BCRYPT_HASH',  // NOT a real password — replace in prod
+      password: adminPasswordHash,
       nameUser: 'Seed Admin',
       role: 'ADMIN',
       isActive: true,
     },
   })
   console.log('  ✔  Seed user:', seedUser.idUser)
+
+  // Second Admin account for 4-eyes cross-admin test approval workflow
+  const reviewerAdmin = await prisma.user.upsert({
+    where: { email: 'admin2@ielts.dev' },
+    update: {},
+    create: {
+      email: 'admin2@ielts.dev',
+      password: adminPasswordHash,
+      nameUser: 'Reviewer Admin',
+      role: 'ADMIN',
+      isActive: true,
+    },
+  })
+  console.log('  ✔  Reviewer admin:', reviewerAdmin.idUser)
 
   // Give seed user 3 free credits
   await prisma.creditBalance.upsert({
@@ -949,6 +965,9 @@ async function main() {
       duration: 3600,          // 60 minutes in seconds
       numberQuestion: 13,      // Total questions seeded here (Reading normally has 40)
       level: Level.Mid,
+      approvalStatus: TestApprovalStatus.APPROVED,
+      reviewedById: reviewerAdmin.idUser,
+      reviewedAt: new Date(),
     },
   })
   console.log('  ✔  Reading test:', readingTest.idTest)
@@ -1222,6 +1241,9 @@ async function main() {
       numberQuestion: 8,
       audioUrl: 'https://cdn.ielts.dev/audio/mock1_master.mp3',  // Master audio
       level: Level.Mid,
+      approvalStatus: TestApprovalStatus.APPROVED,
+      reviewedById: reviewerAdmin.idUser,
+      reviewedAt: new Date(),
     },
   })
   console.log('  ✔  Listening test:', listeningTest.idTest)
@@ -1404,6 +1426,9 @@ async function main() {
       duration: 3600,    // 60 minutes total
       numberQuestion: 2, // 2 tasks = 2 "questions"
       level: Level.Mid,
+      approvalStatus: TestApprovalStatus.APPROVED,
+      reviewedById: reviewerAdmin.idUser,
+      reviewedAt: new Date(),
     },
   })
   console.log('  ✔  Writing test:', writingTest.idTest)
@@ -1474,6 +1499,9 @@ async function main() {
       duration: 900,    // ~15 minutes
       numberQuestion: 9,
       level: Level.Mid,
+      approvalStatus: TestApprovalStatus.APPROVED,
+      reviewedById: reviewerAdmin.idUser,
+      reviewedAt: new Date(),
     },
   })
   console.log('  ✔  Speaking test:', speakingTest.idTest)
