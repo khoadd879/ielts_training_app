@@ -24,6 +24,7 @@ import { Roles } from '../../common/decorators/roles.decorator';
 import { VocabPoolService, ListVocabSeedParams } from './vocab-pool.service';
 import { CreateVocabSeedDto } from './dto/create-vocab-seed.dto';
 import { UpdateVocabSeedDto } from './dto/update-vocab-seed.dto';
+import { CloudinaryService } from '../../cloudinary/cloudinary.service';
 
 @ApiBearerAuth()
 @Controller('vocab-pool')
@@ -31,7 +32,46 @@ import { UpdateVocabSeedDto } from './dto/update-vocab-seed.dto';
 @Roles(Role.ADMIN, Role.GIAOVIEN)
 @UsePipes(new ValidationPipe({ whitelist: true, transform: true }))
 export class VocabPoolController {
-  constructor(private readonly service: VocabPoolService) {}
+  constructor(
+    private readonly service: VocabPoolService,
+    private readonly cloudinaryService: CloudinaryService,
+  ) {}
+
+  @Post('upload-image')
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: 5 * 1024 * 1024 },
+      fileFilter: (_req, file, cb) => {
+        if (!/^image\/(jpeg|jpg|png|gif|webp)$/i.test(file.mimetype)) {
+          return cb(
+            new BadRequestException('Chỉ chấp nhận file ảnh (jpg, jpeg, png, webp, gif)'),
+            false,
+          );
+        }
+        cb(null, true);
+      },
+    }),
+  )
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({
+    schema: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', format: 'binary', description: 'Vocabulary illustration image' },
+      },
+    },
+  })
+  async uploadImage(@UploadedFile() file?: Express.Multer.File) {
+    if (!file) {
+      throw new BadRequestException('Vui lòng chọn file ảnh để tải lên');
+    }
+    const uploaded = await this.cloudinaryService.uploadFile(
+      file,
+      'vocab/illustrations',
+      'image',
+    );
+    return { imageUrl: uploaded.secure_url };
+  }
 
   @Post('create')
   create(@Body() dto: CreateVocabSeedDto) {

@@ -47,6 +47,32 @@ describe('VocabPoolService', () => {
       expect(result).toEqual(expected);
     });
 
+    it('persists valid http(s) imageUrl and rejects unsafe protocols', async () => {
+      const dto = {
+        word: 'glacier',
+        meaning: 'sông băng',
+        tier: 1,
+        VocabType: 'NOUN' as any,
+        imageUrl: 'https://res.cloudinary.com/demo/image/upload/glacier.jpg',
+      };
+      db.vocabSeed.create.mockResolvedValue({ idSeed: 'seed-img', ...dto });
+
+      const result = await service.createSeed(dto);
+      expect(db.vocabSeed.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ imageUrl: dto.imageUrl }),
+      });
+      expect(result.imageUrl).toBe(dto.imageUrl);
+
+      await expect(
+        service.createSeed({
+          word: 'river',
+          meaning: 'dòng sông',
+          VocabType: 'NOUN' as any,
+          imageUrl: 'javascript:alert(1)',
+        }),
+      ).rejects.toThrow(/imageUrl|URL|ảnh/i);
+    });
+
     it('throws ConflictException on duplicate (word, VocabType)', async () => {
       db.vocabSeed.create.mockRejectedValue({ code: 'P2002' });
       await expect(

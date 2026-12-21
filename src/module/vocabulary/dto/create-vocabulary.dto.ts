@@ -33,6 +33,10 @@ export class CreateVocabularyDto {
   @IsOptional()
   example: string;
 
+  @ApiProperty({ example: 'https://example.com/vocab.jpg', required: false })
+  @IsOptional()
+  imageUrl?: string;
+
   @ApiProperty({ example: 'NOUN', enum: VocabType })
   @IsNotEmpty({ message: 'Vocabulary type should not be empty' })
   @IsEnum(VocabType, { message: 'Invalid vocabulary type' })

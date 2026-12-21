@@ -12,6 +12,7 @@ export interface VocabSeedQualityInput {
   phonetic?: string | null;
   ipa?: string | null;
   example?: string | null;
+  imageUrl?: string | null;
 }
 
 export function cleanTextField(value: string): string {
@@ -72,6 +73,13 @@ export function validateVocabSeedFields(
     }
   }
 
+  if (typeof input.imageUrl === 'string' && input.imageUrl.trim().length > 0) {
+    const url = input.imageUrl.trim();
+    if (!/^https?:\/\/\S+$/i.test(url)) {
+      return `URL ảnh (imageUrl) phải bắt đầu bằng http:// hoặc https://: "${url}"`;
+    }
+  }
+
   return null;
 }
 
@@ -89,6 +97,10 @@ export function sanitizeVocabSeedDto<T extends VocabSeedQualityInput>(dto: T): T
   if (typeof out.phonetic === 'string') out.phonetic = cleanTextField(out.phonetic);
   if (typeof out.ipa === 'string') out.ipa = cleanTextField(out.ipa);
   if (typeof out.example === 'string') out.example = cleanTextField(out.example);
+  if (typeof out.imageUrl === 'string') {
+    const trimmed = out.imageUrl.trim();
+    out.imageUrl = trimmed.length > 0 ? trimmed : null;
+  }
   assertValidVocabSeedFields(out);
   return out;
 }

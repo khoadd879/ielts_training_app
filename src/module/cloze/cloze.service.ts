@@ -29,6 +29,34 @@ export class ClozeService {
     });
   }
 
+  private buildShuffledWordBank(
+    blanks: Array<{
+      correctAnswer?: string | null;
+      vocabSeed?: { word?: string | null; imageUrl?: string | null } | null;
+    }>,
+  ): { wordBank: string[]; wordBankItems: Array<{ word: string; imageUrl: string | null }> } {
+    const map = new Map<string, string | null>();
+    for (const b of blanks) {
+      const w = (b.correctAnswer ?? b.vocabSeed?.word ?? '').trim();
+      if (!w) continue;
+      if (!map.has(w) || (!map.get(w) && b.vocabSeed?.imageUrl)) {
+        map.set(w, b.vocabSeed?.imageUrl ?? null);
+      }
+    }
+    const items = Array.from(map.entries()).map(([word, imageUrl]) => ({
+      word,
+      imageUrl,
+    }));
+    for (let i = items.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [items[i], items[j]] = [items[j], items[i]];
+    }
+    return {
+      wordBank: items.map((item) => item.word),
+      wordBankItems: items,
+    };
+  }
+
   async getPassageDetail(idClozePassage: string) {
     const passage = await this.db.clozePassage.findUnique({
       where: { idClozePassage },
@@ -39,7 +67,7 @@ export class ClozeService {
             idClozeBlank: true,
             position: true,
             correctAnswer: true,
-            vocabSeed: { select: { word: true } },
+            vocabSeed: { select: { word: true, imageUrl: true } },
           },
           orderBy: { position: 'asc' },
         },
@@ -50,15 +78,7 @@ export class ClozeService {
       throw new NotFoundException(`Passage ${idClozePassage} not found`);
     }
 
-    // Extract answers to form the word bank, shuffle so order doesn't reveal positions
-    const words = passage.blanks
-      .map((b) => (b.correctAnswer ?? b.vocabSeed?.word ?? '').trim())
-      .filter((w) => w.length > 0);
-    const uniqueWords = Array.from(new Set(words));
-    for (let i = uniqueWords.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [uniqueWords[i], uniqueWords[j]] = [uniqueWords[j], uniqueWords[i]];
-    }
+    const { wordBank, wordBankItems } = this.buildShuffledWordBank(passage.blanks);
 
     // Sanitize blanks: do not leak correctAnswer or vocabSeed to student
     const safeBlanks = passage.blanks.map((b) => ({
@@ -69,7 +89,8 @@ export class ClozeService {
     return {
       ...passage,
       blanks: safeBlanks,
-      wordBank: uniqueWords,
+      wordBank,
+      wordBankItems,
     };
   }
 
@@ -84,7 +105,7 @@ export class ClozeService {
               idClozeBlank: true,
               position: true,
               correctAnswer: true,
-              vocabSeed: { select: { word: true } },
+              vocabSeed: { select: { word: true, imageUrl: true } },
             },
             orderBy: { position: 'asc' },
           },
@@ -95,14 +116,7 @@ export class ClozeService {
         throw new NotFoundException(`Passage ${idClozePassage} not found`);
       }
 
-      const words = passage.blanks
-        .map((b) => (b.correctAnswer ?? b.vocabSeed?.word ?? '').trim())
-        .filter((w) => w.length > 0);
-      const uniqueWords = Array.from(new Set(words));
-      for (let i = uniqueWords.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [uniqueWords[i], uniqueWords[j]] = [uniqueWords[j], uniqueWords[i]];
-      }
+      const { wordBank, wordBankItems } = this.buildShuffledWordBank(passage.blanks);
 
       const safeBlanks = passage.blanks.map((b) => ({
         idClozeBlank: b.idClozeBlank,
@@ -129,7 +143,8 @@ export class ClozeService {
           idClozeAttempt: recent.idClozeAttempt,
           totalBlanks: recent.totalBlanks,
           blanks: safeBlanks,
-          wordBank: uniqueWords,
+          wordBank,
+          wordBankItems,
           passageText: passage.passageText,
         };
       }
@@ -146,7 +161,8 @@ export class ClozeService {
         idClozeAttempt: attempt.idClozeAttempt,
         totalBlanks: attempt.totalBlanks,
         blanks: safeBlanks,
-        wordBank: uniqueWords,
+        wordBank,
+        wordBankItems,
         passageText: passage.passageText,
       };
     });
@@ -160,7 +176,9 @@ export class ClozeService {
           include: {
             blanks: {
               orderBy: { position: 'asc' },
-              include: { vocabSeed: { select: { word: true } } },
+              include: {
+                vocabSeed: { select: { word: true, meaning: true, imageUrl: true } },
+              },
             },
           },
         },
@@ -191,6 +209,8 @@ export class ClozeService {
         userAnswer,
         isCorrect: userAnswer.length > 0 && userAnswer.toLowerCase() === correctAnswer?.trim().toLowerCase(),
         correctAnswer,
+        meaning: blank.vocabSeed?.meaning ?? null,
+        imageUrl: blank.vocabSeed?.imageUrl ?? null,
       };
     });
     const correctCount = results.filter((result) => result.isCorrect).length;
@@ -243,7 +263,11 @@ export class ClozeService {
         results: {
           orderBy: { blank: { position: 'asc' } },
           include: {
-            blank: { include: { vocabSeed: { select: { word: true, meaning: true } } } },
+            blank: {
+              include: {
+                vocabSeed: { select: { word: true, meaning: true, imageUrl: true } },
+              },
+            },
           },
         },
       },

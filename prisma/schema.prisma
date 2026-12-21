@@ -400,6 +400,7 @@ model Vocabulary {
   phonetic      String?
   meaning       String
   example       String?
+  imageUrl      String?
   VocabType     VocabType
   level         Level?
   lastReviewed  DateTime?
@@ -436,6 +437,7 @@ model VocabSeed {
   phonetic        String?
   example         String?
   exampleAudioUrl String?
+  imageUrl        String?
   ipa             String?
   VocabType       VocabType
   tier            Int      @default(1)

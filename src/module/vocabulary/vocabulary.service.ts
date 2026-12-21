@@ -182,6 +182,7 @@ export class VocabularyService {
           word: seed.word,
           meaning: seed.meaning,
           phonetic: seed.phonetic,
+          imageUrl: seed.imageUrl ?? null,
           VocabType: seed.VocabType,
           sourceSeedId: seed.idSeed,
         },
@@ -266,7 +267,10 @@ export class VocabularyService {
           ],
         },
       },
-      include: { mastery: true },
+      include: {
+        mastery: true,
+        sourceSeed: { select: { imageUrl: true } },
+      },
       take: limit,
     });
 
@@ -278,7 +282,10 @@ export class VocabularyService {
       return a.createdAt.getTime() - b.createdAt.getTime();
     });
 
-    return list;
+    return list.map(({ sourceSeed, ...rest }) => ({
+      ...rest,
+      imageUrl: rest.imageUrl ?? sourceSeed?.imageUrl ?? null,
+    }));
   }
 
   /**
@@ -419,7 +426,7 @@ export class VocabularyService {
    * Transaction: create Vocabulary + VocabMastery.
    */
   async createVocabulary(createVocabularyDto: CreateVocabularyDto) {
-    const { idUser, idTopic, word, meaning, phonetic, example, VocabType, level } = createVocabularyDto;
+    const { idUser, idTopic, word, meaning, phonetic, example, imageUrl, VocabType, level } = createVocabularyDto;
 
     const existingUser = await this.databaseService.user.findUnique({ where: { idUser } });
     if (!existingUser) {
@@ -438,6 +445,7 @@ export class VocabularyService {
           meaning,
           phonetic,
           example,
+          imageUrl: imageUrl?.trim() || null,
           VocabType,
           level,
         },
@@ -464,15 +472,20 @@ export class VocabularyService {
     pagination: { page: number; limit: number; skip: number },
   ) {
     const { page, limit, skip } = pagination;
-    const [data, total] = await this.databaseService.$transaction([
+    const [rows, total] = await this.databaseService.$transaction([
       this.databaseService.vocabulary.findMany({
         where: { idUser },
+        include: { sourceSeed: { select: { imageUrl: true } } },
         skip,
         take: limit,
         orderBy: { createdAt: 'desc' },
       }),
       this.databaseService.vocabulary.count({ where: { idUser } }),
     ]);
+    const data = rows.map(({ sourceSeed, ...rest }: any) => ({
+      ...rest,
+      imageUrl: rest.imageUrl ?? sourceSeed?.imageUrl ?? null,
+    }));
     return {
       message: 'Vocabulary retrieved',
       data,
@@ -482,7 +495,7 @@ export class VocabularyService {
   }
 
   async update(idVocab: string, updateVocabularyDto: UpdateVocabularyDto) {
-    const { idUser, idTopic, word, meaning, phonetic, example, VocabType, level } = updateVocabularyDto;
+    const { idUser, idTopic, word, meaning, phonetic, example, imageUrl, VocabType, level } = updateVocabularyDto;
 
     const existingVocabulary = await this.databaseService.vocabulary.findUnique({ where: { idVocab } });
     if (!existingVocabulary) throw new BadRequestException('Vocabulary not found');
@@ -492,7 +505,16 @@ export class VocabularyService {
 
     const data = await this.databaseService.vocabulary.update({
       where: { idVocab },
-      data: { idTopic, word, meaning, phonetic, example, VocabType, level },
+      data: {
+        idTopic,
+        word,
+        meaning,
+        phonetic,
+        example,
+        ...(imageUrl !== undefined ? { imageUrl: imageUrl?.trim() || null } : {}),
+        VocabType,
+        level,
+      },
     });
 
     return { message: 'Vocabulary updated successfully', data, status: 200 };
@@ -703,6 +725,8 @@ Return ONLY a JSON object with these exact keys:
       word: s.word,
       phonetic: s.phonetic,
       meaning: s.meaning,
+      example: s.example,
+      imageUrl: s.imageUrl ?? null,
       VocabType: s.VocabType,
     }));
   }
@@ -742,6 +766,7 @@ Return ONLY a JSON object with these exact keys:
               word: seed.word,
               meaning: seed.meaning,
               phonetic: seed.phonetic,
+              imageUrl: seed.imageUrl ?? null,
               VocabType: seed.VocabType,
               sourceSeedId: seed.idSeed,
             },
@@ -1071,7 +1096,10 @@ Return ONLY a JSON object with these exact keys:
           ],
         },
       },
-      include: { mastery: true },
+      include: {
+        mastery: true,
+        sourceSeed: { select: { imageUrl: true } },
+      },
       take: quota,
     });
 
@@ -1131,12 +1159,20 @@ Return ONLY a JSON object with these exact keys:
         meaning: v.meaning,
         VocabType: v.VocabType,
         example: v.example,
+        imageUrl: v.imageUrl ?? null,
         isNew: true,
       }));
       newCount = newWords.length;
     }
 
-    const allWords = [...dueWords.map(w => ({ ...w, isNew: false })), ...newWords];
+    const allWords = [
+      ...dueWords.map((w: any) => ({
+        ...w,
+        imageUrl: w.imageUrl ?? w.sourceSeed?.imageUrl ?? null,
+        isNew: false,
+      })),
+      ...newWords,
+    ];
     const dueOnly = allWords.filter(w => !w.isNew);
     const newOnly = allWords.filter(w => w.isNew);
 
@@ -1154,6 +1190,7 @@ Return ONLY a JSON object with these exact keys:
         meaning: v.meaning,
         VocabType: v.VocabType,
         example: v.example,
+        imageUrl: v.imageUrl ?? null,
         isNew: v.isNew,
       })),
       dueCount,
@@ -1203,6 +1240,7 @@ Return ONLY a JSON object with these exact keys:
                 phonetic: seed.phonetic,
                 VocabType: seed.VocabType,
                 example: seed.example,
+                imageUrl: seed.imageUrl ?? null,
                 sourceSeedId: seed.idSeed,
                 idTopic: topicId || null,
               },
