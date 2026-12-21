@@ -1,3 +1,6 @@
+import { Role } from '@prisma/client';
+import { RolesGuard } from 'src/common/guards/roles.guard';
+import { Roles } from 'src/common/decorators/roles.decorator';
 import {
   Controller,
   Get,
@@ -6,6 +9,7 @@ import {
   Patch,
   Param,
   Delete,
+  UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
 import { PassageService } from './passage.service';
@@ -19,6 +23,8 @@ import { FileInterceptor } from '@nestjs/platform-express';
 export class PassageController {
   constructor(private readonly passageService: PassageService) {}
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Post('create-passage')
   @UseInterceptors(FileInterceptor('image'))
   @ApiConsumes('multipart/form-data')
@@ -52,6 +58,8 @@ export class PassageController {
     return this.passageService.findById(idPassage);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Patch('update-passage/:idPassage')
   @UseInterceptors(FileInterceptor('image'))
   @ApiConsumes('multipart/form-data')
@@ -76,6 +84,8 @@ export class PassageController {
     return this.passageService.updatePassage(idPassage, updatePassageDto, file);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Delete('delete-passage/:idPassage')
   remove(@Param('idPassage') idPassage: string) {
     return this.passageService.removePassage(idPassage);

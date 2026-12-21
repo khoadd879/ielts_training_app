@@ -13,6 +13,8 @@ import {
 } from 'src/helpers/ielts-test-limits';
 import { TestType } from '@prisma/client';
 
+import { resetTestApprovalByPartId } from '../test/test-approval.helper';
+
 @Injectable()
 export class QuestionService {
   constructor(private readonly databaseService: DatabaseService) {}
@@ -66,6 +68,8 @@ export class QuestionService {
         order: dto.order ?? 0,
       },
     });
+
+    await resetTestApprovalByPartId(this.databaseService, dto.idPart);
 
     return {
       message: 'Question created successfully',
@@ -141,6 +145,11 @@ export class QuestionService {
       },
     });
 
+    await resetTestApprovalByPartId(
+      this.databaseService,
+      dto.idPart || existing.idPart,
+    );
+
     return {
       message: 'Question updated successfully',
       data,
@@ -155,6 +164,8 @@ export class QuestionService {
     if (!existing) throw new NotFoundException('Question not found');
 
     await this.databaseService.question.delete({ where: { idQuestion } });
+
+    await resetTestApprovalByPartId(this.databaseService, existing.idPart);
 
     return {
       message: 'Question deleted successfully',
@@ -270,6 +281,10 @@ export class QuestionService {
     );
 
     const createdRecords = await this.databaseService.$transaction(createOps);
+
+    for (const partId of partIds) {
+      await resetTestApprovalByPartId(this.databaseService, partId);
+    }
 
     return {
       message: 'Questions created successfully',

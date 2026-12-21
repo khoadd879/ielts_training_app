@@ -2152,6 +2152,7 @@ export class StudyPlannerService {
       const [testsRaw, resultsRaw, topicsRaw] = await Promise.all([
         this.db.test?.findMany
           ? this.db.test.findMany({
+              where: { approvalStatus: 'APPROVED' },
               select: {
                 idTest: true,
                 title: true,

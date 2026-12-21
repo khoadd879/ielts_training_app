@@ -2,6 +2,7 @@ import { getStudyDay } from 'src/core/utils/study-day.util';
 import { randomUUID } from 'node:crypto';
 import {
   BadRequestException,
+  ForbiddenException,
   Inject,
   Injectable,
   Logger,
@@ -15,6 +16,7 @@ import {
   Level,
   Prisma,
   QuestionType,
+  TestApprovalStatus,
   TestStatus,
   TestType,
   WritingTaskType,
@@ -234,6 +236,12 @@ export class UserTestResultService {
       where: { idTest },
     });
     if (!existingTest) throw new BadRequestException('Test not found');
+    if (
+      existingTest.approvalStatus &&
+      existingTest.approvalStatus !== TestApprovalStatus.APPROVED
+    ) {
+      throw new ForbiddenException('Đề thi chưa được phê duyệt để công khai');
+    }
 
     const testResult = await this.databaseService.userTestResult.create({
       data: {

@@ -8,6 +8,8 @@ import { UpdateSpeakingTaskDto } from './dto/update-speaking-task.dto';
 import { DatabaseService } from 'src/database/database.service';
 import { CloudinaryService } from 'src/cloudinary/cloudinary.service';
 
+import { resetTestApprovalIfNeeded } from '../test/test-approval.helper';
+
 @Injectable()
 export class SpeakingTaskService {
   constructor(
@@ -33,6 +35,8 @@ export class SpeakingTaskService {
         part,
       },
     });
+
+    await resetTestApprovalIfNeeded(this.databaseService, idTest);
 
     return {
       message: 'Speaking task created successfully',
@@ -104,6 +108,11 @@ export class SpeakingTaskService {
       },
     });
 
+    await resetTestApprovalIfNeeded(
+      this.databaseService,
+      idTest || existingSpeakingTask.idTest,
+    );
+
     return {
       message: 'Speaking task updated successfully',
       data,
@@ -127,6 +136,11 @@ export class SpeakingTaskService {
         idSpeakingTask: id,
       },
     });
+
+    await resetTestApprovalIfNeeded(
+      this.databaseService,
+      existingSpeakingTask.idTest,
+    );
 
     return {
       message: 'Speaking task removed successfully',

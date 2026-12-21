@@ -1,3 +1,6 @@
+import { Role } from '@prisma/client';
+import { RolesGuard } from 'src/common/guards/roles.guard';
+import { Roles } from 'src/common/decorators/roles.decorator';
 import {
   Controller,
   Get,
@@ -6,6 +9,7 @@ import {
   Patch,
   Param,
   Delete,
+  UseGuards,
   UseInterceptors,
   UploadedFile,
 } from '@nestjs/common';
@@ -20,6 +24,8 @@ import { FileInterceptor } from '@nestjs/platform-express';
 export class WritingTaskController {
   constructor(private readonly writingTaskService: WritingTaskService) {}
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Post('create-writing-task')
   @UseInterceptors(FileInterceptor('image'))
   @ApiConsumes('multipart/form-data')
@@ -55,6 +61,8 @@ export class WritingTaskController {
     return this.writingTaskService.findOne(idWritingTask);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Patch('update-writing-task/:idWritingTask')
   @UseInterceptors(FileInterceptor('image'))
   @ApiConsumes('multipart/form-data')
@@ -82,6 +90,8 @@ export class WritingTaskController {
     );
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Delete('delete-writing-task/:idWritingTask')
   remove(@Param('idWritingTask') idWritingTask: string) {
     return this.writingTaskService.remove(idWritingTask);

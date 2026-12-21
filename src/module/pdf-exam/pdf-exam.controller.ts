@@ -7,13 +7,17 @@ import {
   Param,
   Patch,
   Post,
+  Req,
   UploadedFile,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiBody, ApiConsumes } from '@nestjs/swagger';
+import { Role } from '@prisma/client';
 import { JwtAuthGuard } from '../../auth/passport/jwt-auth.guard';
+import { RolesGuard } from '../../common/guards/roles.guard';
+import { Roles } from '../../common/decorators/roles.decorator';
 import { PdfExamService } from './services/pdf-exam.service';
 import { UploadPdfDto } from './dto/upload-pdf.dto';
 import {
@@ -24,7 +28,8 @@ import {
 
 @ApiBearerAuth()
 @Controller('pdf-exam')
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(Role.ADMIN)
 export class PdfExamController {
   private readonly logger = new Logger(PdfExamController.name);
 
@@ -134,8 +139,10 @@ export class PdfExamController {
   @Post('save/:idSession')
   async saveSession(
     @Param('idSession') idSession: string,
-    @Body('idUser') idUser: string,
+    @Req() req: any,
+    @Body('idUser') bodyIdUser?: string,
   ): Promise<SaveResultDto> {
+    const idUser = req.user?.userId || bodyIdUser;
     this.logger.log(
       `[SAVE] POST /pdf-exam/save/${idSession} - idUser: ${idUser}`,
     );

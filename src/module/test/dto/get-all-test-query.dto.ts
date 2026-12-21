@@ -1,6 +1,6 @@
 import { Type } from 'class-transformer';
 import { IsEnum, IsInt, IsOptional, IsString, Max, Min } from 'class-validator';
-import { Level, TestType } from '@prisma/client';
+import { Level, TestApprovalStatus, TestType } from '@prisma/client';
 import { PaginationDto } from '../../../common/dto/pagination.dto';
 
 export class GetAllTestQueryDto extends PaginationDto {
@@ -33,4 +33,8 @@ export class GetAllTestQueryDto extends PaginationDto {
   @IsOptional()
   @IsString()
   search?: string;
+
+  @IsOptional()
+  @IsEnum(TestApprovalStatus)
+  approvalStatus?: TestApprovalStatus;
 }

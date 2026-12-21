@@ -444,6 +444,7 @@ export class PdfExamService {
               description: `Imported from PDF session ${idSession}`,
               testType: session.testType,
               level: dataToSave.level || 'Mid',
+              approvalStatus: 'DRAFT',
               duration:
                 session.testType === TestType.WRITING
                   ? 3600

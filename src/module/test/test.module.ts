@@ -7,11 +7,14 @@ import { CloudinaryModule } from 'src/cloudinary/cloudinary.module';
 import { CacheModule } from '@nestjs/cache-manager';
 import { MulterModule } from '@nestjs/platform-express';
 
+import { AuditLogModule } from '../audit-log/audit-log.module';
+
 @Module({
   imports: [
     DatabaseModule,
     UsersModule,
     CloudinaryModule,
+    AuditLogModule,
     CacheModule.register({
       ttl: 5, // time-to-live (seconds)
       max: 100, // maximum number of items in cache

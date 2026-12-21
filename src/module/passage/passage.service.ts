@@ -4,6 +4,8 @@ import { UpdatePassageDto } from './dto/update-passage.dto';
 import { DatabaseService } from 'src/database/database.service';
 import { CloudinaryService } from 'src/cloudinary/cloudinary.service';
 
+import { resetTestApprovalByPartId } from '../test/test-approval.helper';
+
 @Injectable()
 export class PassageService {
   constructor(
@@ -48,6 +50,7 @@ export class PassageService {
         numberParagraph: numParagraph,
       },
     });
+    await resetTestApprovalByPartId(this.databaseService, idPart);
     return {
       message: 'Passage created successfully',
       data,
@@ -138,6 +141,7 @@ export class PassageService {
         numberParagraph: numParagraph,
       },
     });
+    await resetTestApprovalByPartId(this.databaseService, idPart);
     return {
       message: 'Passage updated successfully',
       data,
@@ -157,6 +161,11 @@ export class PassageService {
         idPassage,
       },
     });
+
+    await resetTestApprovalByPartId(
+      this.databaseService,
+      existingPassage.idPart,
+    );
 
     return {
       message: 'Delete passage successfully',

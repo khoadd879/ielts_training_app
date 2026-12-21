@@ -2,7 +2,7 @@ import { Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import type { Cache } from 'cache-manager';
 import { DatabaseService } from 'src/database/database.service';
-import { Level, Test, TestType } from '@prisma/client';
+import { Level, Test, TestApprovalStatus, TestType } from '@prisma/client';
 
 const LevelWeight = {
   [Level.Low]: 1,
@@ -52,10 +52,11 @@ export class RecommendTestService {
       const completedTestIds = userHistory.map((h) => h.test.idTest);
       const userProfile = this.analyzeUserProfile(userHistory);
 
-      // 2. Lấy TOÀN BỘ bài test chưa làm
+      // 2. Lấy TOÀN BỘ bài test đã duyệt chưa làm
       const availableTests = await this.databaseService.test.findMany({
         where: {
           idTest: { notIn: completedTestIds },
+          approvalStatus: TestApprovalStatus.APPROVED,
         },
         select: {
           idTest: true,

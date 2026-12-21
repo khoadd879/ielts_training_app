@@ -24,12 +24,16 @@ import { ValidateMetadataPipe } from '../../core/validators/validate-metadata.pi
 export class QuestionController {
   constructor(private readonly questionService: QuestionService) {}
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Post('create-question')
   @UsePipes(ValidateMetadataPipe)
   create(@Body() createQuestionDto: CreateQuestionDto) {
     return this.questionService.createQuestion(createQuestionDto);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Post('create-many-questions')
   @ApiBody({ type: CreateManyQuestionsDto })
   @UsePipes(ValidateMetadataPipe)
@@ -38,19 +42,21 @@ export class QuestionController {
   }
 
   @UseGuards(RolesGuard)
-  @Roles(Role.ADMIN, Role.GIAOVIEN)
+  @Roles(Role.ADMIN)
   @Get('find-by-question-group/:idQuestionGroup')
   findByQuestionGroup(@Param('idQuestionGroup') idQuestionGroup: string) {
     return this.questionService.findByQuestionGroup(idQuestionGroup);
   }
 
   @UseGuards(RolesGuard)
-  @Roles(Role.ADMIN, Role.GIAOVIEN)
+  @Roles(Role.ADMIN)
   @Get('find-by-id/:idQuestion')
   findById(@Param('idQuestion') idQuestion: string) {
     return this.questionService.findById(idQuestion);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Patch('update-question/:idQuestion')
   @UsePipes(ValidateMetadataPipe)
   update(
@@ -60,6 +66,8 @@ export class QuestionController {
     return this.questionService.updateQuestion(idQuestion, updateQuestionDto);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Delete('delete-question/:idQuestion')
   remove(@Param('idQuestion') idQuestion: string) {
     return this.questionService.removeQuestion(idQuestion);

@@ -1,3 +1,6 @@
+import { Role } from '@prisma/client';
+import { RolesGuard } from 'src/common/guards/roles.guard';
+import { Roles } from 'src/common/decorators/roles.decorator';
 import {
   Controller,
   Get,
@@ -6,6 +9,7 @@ import {
   Patch,
   Param,
   Delete,
+  UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
 import { SpeakingTaskService } from './speaking-task.service';
@@ -18,6 +22,8 @@ import { ApiBearerAuth } from '@nestjs/swagger';
 export class SpeakingTaskController {
   constructor(private readonly speakingTaskService: SpeakingTaskService) {}
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Post('create-speaking-task')
   create(@Body() createSpeakingTaskDto: CreateSpeakingTaskDto) {
     return this.speakingTaskService.create(createSpeakingTaskDto);
@@ -33,6 +39,8 @@ export class SpeakingTaskController {
     return this.speakingTaskService.findOne(idSpeakingTask);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Patch('update-speaking-task/:idSpeakingTask')
   update(
     @Param('idSpeakingTask') idSpeakingTask: string,
@@ -44,6 +52,8 @@ export class SpeakingTaskController {
     );
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Delete('remove-speaking-task/:idSpeakingTask')
   remove(@Param('idSpeakingTask') idSpeakingTask: string) {
     return this.speakingTaskService.remove(idSpeakingTask);

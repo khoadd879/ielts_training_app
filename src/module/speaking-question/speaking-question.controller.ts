@@ -1,3 +1,6 @@
+import { Role } from '@prisma/client';
+import { RolesGuard } from 'src/common/guards/roles.guard';
+import { Roles } from 'src/common/decorators/roles.decorator';
 import {
   Controller,
   Get,
@@ -6,6 +9,7 @@ import {
   Patch,
   Param,
   Delete,
+  UseGuards,
 } from '@nestjs/common';
 import { SpeakingQuestionService } from './speaking-question.service';
 import { CreateSpeakingQuestionDto } from './dto/create-speaking-question.dto';
@@ -20,6 +24,8 @@ export class SpeakingQuestionController {
     private readonly speakingQuestionService: SpeakingQuestionService,
   ) {}
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Post('create-speaking-question')
   createBulk(@Body() createSpeakingQuestionDto: CreateBulkSpeakingQuestionDto) {
     return this.speakingQuestionService.createBulk(createSpeakingQuestionDto);
@@ -30,6 +36,8 @@ export class SpeakingQuestionController {
     return this.speakingQuestionService.findAllbyIdSpeakingTask(idSpeakingTask);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Patch('update-speaking-question/:idSpeakingQuestion')
   update(
     @Param('idSpeakingQuestion') idSpeakingQuestion: string,
@@ -41,6 +49,8 @@ export class SpeakingQuestionController {
     );
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Delete('remove-speaking-question/:idSpeakingQuestion')
   remove(@Param('idSpeakingQuestion') idSpeakingQuestion: string) {
     return this.speakingQuestionService.remove(idSpeakingQuestion);

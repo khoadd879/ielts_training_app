@@ -24,6 +24,8 @@ import { FileInterceptor } from '@nestjs/platform-express';
 export class QuestionGroupController {
   constructor(private readonly questionGroupService: QuestionGroupService) {}
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Post('create-question-group')
   @UseInterceptors(FileInterceptor('imageUrl'))
   @ApiConsumes('multipart/form-data')
@@ -56,12 +58,14 @@ export class QuestionGroupController {
   }
 
   @UseGuards(RolesGuard)
-  @Roles(Role.ADMIN, Role.GIAOVIEN)
+  @Roles(Role.ADMIN)
   @Get('get-by-id/:idQuestionGroup')
   findById(@Param('idQuestionGroup') idQuestionGroup: string) {
     return this.questionGroupService.findById(idQuestionGroup);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Patch('update-question-group/:idQuestionGroup')
   @UseInterceptors(FileInterceptor('imageUrl'))
   @ApiConsumes('multipart/form-data')
@@ -93,6 +97,8 @@ export class QuestionGroupController {
     );
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Delete('delete-question-group/:idQuestionGroup')
   remove(@Param('idQuestionGroup') idQuestionGroup: string) {
     return this.questionGroupService.removeQuestionGroup(idQuestionGroup);

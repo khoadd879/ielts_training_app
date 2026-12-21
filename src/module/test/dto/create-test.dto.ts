@@ -11,9 +11,9 @@ import {
 
 export class CreateTestDto {
   @IsString()
-  @IsNotEmpty()
-  @ApiProperty({ example: '123' })
-  idUser: string;
+  @IsOptional()
+  @ApiProperty({ example: '123', required: false })
+  idUser?: string;
 
   @ApiProperty({ example: 'Sample Test Title' })
   @IsNotEmpty({ message: 'Title cannot be empty' })

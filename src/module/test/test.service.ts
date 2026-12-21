@@ -1,8 +1,10 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { CreateTestDto } from './dto/create-test.dto';
 import { UpdateTestDto } from './dto/update-test.dto';
@@ -14,17 +16,26 @@ import {
 import { DatabaseService } from 'src/database/database.service';
 import { CloudinaryService } from 'src/cloudinary/cloudinary.service';
 import { UsersService } from '../users/users.service';
+import { AuditLogService } from '../audit-log/audit-log.service';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import type { Cache } from 'cache-manager';
 import {
   Level,
   Prisma,
   QuestionType,
+  Role,
   SpeakingPartType,
+  TestApprovalStatus,
   TestType,
   WritingTaskType,
 } from '@prisma/client';
 import { GetAllTestQueryDto } from './dto/get-all-test-query.dto';
+
+export interface ApprovalActor {
+  userId: string;
+  role: Role;
+  email?: string;
+}
 
 @Injectable()
 export class TestService {
@@ -33,15 +44,17 @@ export class TestService {
     private readonly cloudinaryService: CloudinaryService,
     private readonly userService: UsersService,
     @Inject(CACHE_MANAGER) private cache: Cache,
+    @Optional() private readonly auditLogService?: AuditLogService,
   ) {}
 
   async createTest(
     createTestDto: CreateTestDto,
     file?: Express.Multer.File,
     audioFile?: Express.Multer.File,
+    actorId?: string,
   ) {
     const {
-      idUser,
+      idUser: dtoUserId,
       testType,
       title,
       description,
@@ -51,6 +64,12 @@ export class TestService {
       img,
       audioUrl,
     } = createTestDto;
+
+    // Security: always prefer authenticated JWT actorId over client-supplied idUser
+    const idUser = actorId || dtoUserId;
+    if (!idUser) {
+      throw new BadRequestException('Creator user ID is required');
+    }
 
     // Kiểm tra user
     const existingUser = await this.databaseService.user.findUnique({
@@ -103,7 +122,7 @@ export class TestService {
         );
     }
 
-    // Tạo test trong DB
+    // Tạo test trong DB — luôn bắt đầu ở trạng thái DRAFT để đợi hoàn thiện & gửi duyệt
     const data = await this.databaseService.$transactionWithRetry(
       async (tx) => {
         return tx.test.create({
@@ -117,6 +136,7 @@ export class TestService {
             numberQuestion: Number(numberQuestion),
             img: imageUrl,
             audioUrl: audio,
+            approvalStatus: TestApprovalStatus.DRAFT,
           },
         });
       },
@@ -189,7 +209,9 @@ export class TestService {
         ? Number(query.part)
         : undefined;
 
-    const where: Prisma.TestWhereInput = {};
+    const where: Prisma.TestWhereInput = {
+      approvalStatus: TestApprovalStatus.APPROVED,
+    };
     if (query.testType) where.testType = query.testType;
     if (query.level) where.level = query.level;
     if (query.search?.trim()) {
@@ -379,14 +401,263 @@ export class TestService {
     };
   }
 
+  async findAllForAdmin(query: GetAllTestQueryDto) {
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 50;
+    const skip = query.skip ?? (page - 1) * limit;
+
+    const where: Prisma.TestWhereInput = {};
+    if (query.testType) where.testType = query.testType;
+    if (query.level) where.level = query.level;
+    if (query.approvalStatus) where.approvalStatus = query.approvalStatus;
+    if (query.search?.trim()) {
+      where.title = { contains: query.search.trim(), mode: 'insensitive' };
+    }
+
+    const [tests, bandAgg, total, statusGroups] = await Promise.all([
+      this.databaseService.test.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: [{ createdAt: 'desc' }],
+        include: {
+          user: { select: { idUser: true, nameUser: true, email: true } },
+          reviewedBy: { select: { idUser: true, nameUser: true, email: true } },
+          _count: {
+            select: {
+              userTestResults: true,
+              parts: true,
+              writingTasks: true,
+              speakingTasks: true,
+            },
+          },
+        },
+      }),
+      this.databaseService.userTestResult.groupBy({
+        by: ['idTest'],
+        where: { status: 'FINISHED' },
+        _avg: { bandScore: true },
+      }),
+      this.databaseService.test.count({ where }),
+      this.databaseService.test.groupBy({
+        by: ['approvalStatus'],
+        _count: { _all: true },
+      }),
+    ]);
+
+    const avgByTest = new Map(
+      bandAgg.map((row) => [row.idTest, row._avg.bandScore ?? null]),
+    );
+
+    const statusCounts: Record<string, number> = {
+      ALL: 0,
+      DRAFT: 0,
+      PENDING_APPROVAL: 0,
+      APPROVED: 0,
+      REJECTED: 0,
+    };
+    for (const g of statusGroups) {
+      statusCounts[g.approvalStatus] = g._count._all;
+      statusCounts.ALL += g._count._all;
+    }
+
+    const enriched = tests.map((t) => ({
+      ...t,
+      attempts: t._count?.userTestResults ?? 0,
+      avgBand: avgByTest.get(t.idTest) ?? null,
+    }));
+
+    return {
+      message: 'Admin tests retrieved',
+      data: enriched,
+      status: 200,
+      meta: { page, limit, total, statusCounts },
+    };
+  }
+
+  async submitForApproval(idTest: string, actor: ApprovalActor) {
+    const test = await this.databaseService.test.findUnique({
+      where: { idTest },
+      include: {
+        parts: { select: { _count: { select: { questions: true } } } },
+        writingTasks: { select: { idWritingTask: true } },
+        speakingTasks: {
+          select: {
+            idSpeakingTask: true,
+            _count: { select: { questions: true } },
+          },
+        },
+      },
+    });
+    if (!test) throw new NotFoundException('Test not found');
+
+    if (
+      test.approvalStatus !== TestApprovalStatus.DRAFT &&
+      test.approvalStatus !== TestApprovalStatus.REJECTED
+    ) {
+      throw new BadRequestException(
+        'Chỉ đề ở trạng thái Nháp hoặc Bị từ chối mới có thể gửi duyệt',
+      );
+    }
+
+    const hasContent =
+      test.testType === TestType.WRITING
+        ? (test.writingTasks?.length ?? 0) > 0
+        : test.testType === TestType.SPEAKING
+          ? (test.speakingTasks ?? []).some(
+              (st) => (st._count?.questions ?? 0) > 0,
+            )
+          : (test.parts ?? []).some((p) => (p._count?.questions ?? 0) > 0);
+
+    if (!hasContent) {
+      throw new BadRequestException(
+        'Đề thi chưa có câu hỏi hoặc task nào — vui lòng bổ sung nội dung trước khi gửi duyệt',
+      );
+    }
+
+    const updated = await this.databaseService.test.update({
+      where: { idTest },
+      data: {
+        approvalStatus: TestApprovalStatus.PENDING_APPROVAL,
+        submittedAt: new Date(),
+        rejectionReason: null,
+      },
+    });
+
+    await this.auditLogService?.createEntry({
+      actorId: actor.userId,
+      actorName: actor.email,
+      actorRole: actor.role ?? Role.ADMIN,
+      action: 'TEST_SUBMIT_APPROVAL',
+      targetType: 'Test',
+      targetId: idTest,
+      beforeValue: { approvalStatus: test.approvalStatus },
+      afterValue: { approvalStatus: TestApprovalStatus.PENDING_APPROVAL },
+    });
+
+    return {
+      message: 'Đã gửi đề thi chờ Admin khác duyệt',
+      data: updated,
+      status: 200,
+    };
+  }
+
+  async approveTest(idTest: string, actor: ApprovalActor) {
+    const test = await this.databaseService.test.findUnique({
+      where: { idTest },
+    });
+    if (!test) throw new NotFoundException('Test not found');
+
+    if (test.idUser === actor.userId) {
+      throw new ForbiddenException(
+        'Admin không thể tự duyệt đề thi do chính mình tạo. Vui lòng nhờ một Admin khác phê duyệt.',
+      );
+    }
+
+    if (test.approvalStatus !== TestApprovalStatus.PENDING_APPROVAL) {
+      throw new BadRequestException(
+        'Chỉ có thể duyệt đề thi đang ở trạng thái Chờ duyệt',
+      );
+    }
+
+    const updated = await this.databaseService.test.update({
+      where: { idTest },
+      data: {
+        approvalStatus: TestApprovalStatus.APPROVED,
+        reviewedById: actor.userId,
+        reviewedAt: new Date(),
+        rejectionReason: null,
+      },
+    });
+
+    await Promise.all([
+      this.cache.del(`test_${idTest}`),
+      this.cache.del('tests_all'),
+    ]);
+
+    await this.auditLogService?.createEntry({
+      actorId: actor.userId,
+      actorName: actor.email,
+      actorRole: actor.role ?? Role.ADMIN,
+      action: 'TEST_APPROVE',
+      targetType: 'Test',
+      targetId: idTest,
+      beforeValue: { approvalStatus: test.approvalStatus },
+      afterValue: {
+        approvalStatus: TestApprovalStatus.APPROVED,
+        reviewedById: actor.userId,
+      },
+    });
+
+    return {
+      message: 'Đã duyệt và công khai đề thi thành công',
+      data: updated,
+      status: 200,
+    };
+  }
+
+  async rejectTest(idTest: string, actor: ApprovalActor, reason: string) {
+    const test = await this.databaseService.test.findUnique({
+      where: { idTest },
+    });
+    if (!test) throw new NotFoundException('Test not found');
+
+    if (test.idUser === actor.userId) {
+      throw new ForbiddenException(
+        'Admin không thể tự từ chối đề thi do chính mình tạo',
+      );
+    }
+
+    const trimmedReason = (reason ?? '').trim();
+    if (!trimmedReason) {
+      throw new BadRequestException('Vui lòng nhập lý do từ chối đề thi');
+    }
+
+    if (test.approvalStatus !== TestApprovalStatus.PENDING_APPROVAL) {
+      throw new BadRequestException(
+        'Chỉ có thể từ chối đề thi đang ở trạng thái Chờ duyệt',
+      );
+    }
+
+    const updated = await this.databaseService.test.update({
+      where: { idTest },
+      data: {
+        approvalStatus: TestApprovalStatus.REJECTED,
+        reviewedById: actor.userId,
+        reviewedAt: new Date(),
+        rejectionReason: trimmedReason,
+      },
+    });
+
+    await this.auditLogService?.createEntry({
+      actorId: actor.userId,
+      actorName: actor.email,
+      actorRole: actor.role ?? Role.ADMIN,
+      action: 'TEST_REJECT',
+      targetType: 'Test',
+      targetId: idTest,
+      beforeValue: { approvalStatus: test.approvalStatus },
+      afterValue: {
+        approvalStatus: TestApprovalStatus.REJECTED,
+        rejectionReason: trimmedReason,
+      },
+    });
+
+    return {
+      message: 'Đã từ chối đề thi',
+      data: updated,
+      status: 200,
+    };
+  }
+
   async update(
     idTest: string,
     updateTestDto: UpdateTestDto,
     file?: Express.Multer.File,
     audioFile?: Express.Multer.File,
+    actorId?: string,
   ) {
     const {
-      idUser,
       testType,
       title,
       description,
@@ -397,13 +668,21 @@ export class TestService {
       audioUrl,
     } = updateTestDto;
 
-    const existingUser = await this.databaseService.user.findUnique({
-      where: {
-        idUser,
-      },
+    const existingTest = await this.databaseService.test.findUnique({
+      where: { idTest },
     });
-    if (!existingUser) {
-      throw new BadRequestException('User not found');
+    if (!existingTest) {
+      throw new NotFoundException('Test not found');
+    }
+
+    const ownerId = existingTest.idUser;
+    if (actorId) {
+      const existingUser = await this.databaseService.user.findUnique({
+        where: { idUser: actorId },
+      });
+      if (!existingUser) {
+        throw new BadRequestException('User not found');
+      }
     }
 
     let imageUrl = img;
@@ -430,17 +709,25 @@ export class TestService {
         throw new BadRequestException(
           'Number of questions cannot be more than 40 for LISTENING or READING tests',
         );
-    } else if (testType === 'WRITING' || testType === 'SPEAKING') {
+    } else if (testType === 'WRITING') {
       if (numberQuestion > 2)
         throw new BadRequestException(
-          'Number of questions cannot be more than 2 for WRITING or SPEAKING tests',
+          'Number of questions cannot be more than 2 for WRITING tests',
+        );
+    } else if (testType === 'SPEAKING') {
+      if (numberQuestion > 3)
+        throw new BadRequestException(
+          'Number of questions cannot be more than 3 for SPEAKING tests',
         );
     }
+
+    const shouldResetApproval =
+      existingTest.approvalStatus === TestApprovalStatus.APPROVED ||
+      existingTest.approvalStatus === TestApprovalStatus.PENDING_APPROVAL;
 
     const data = await this.databaseService.test.update({
       where: { idTest },
       data: {
-        idUser,
         testType,
         title,
         description,
@@ -449,16 +736,27 @@ export class TestService {
         numberQuestion: Number(numberQuestion),
         img: imageUrl,
         audioUrl: audio,
+        ...(shouldResetApproval
+          ? {
+              approvalStatus: TestApprovalStatus.DRAFT,
+              submittedAt: null,
+              reviewedById: null,
+              reviewedAt: null,
+              rejectionReason: null,
+            }
+          : {}),
       },
     });
 
     // Xóa cache liên quan
-    await this.cache.del(`tests_user_${idUser}`);
+    await this.cache.del(`tests_user_${ownerId}`);
     await this.cache.del(`test_${idTest}`);
     await this.cache.del('tests_all');
 
     return {
-      message: 'Test updated successfully',
+      message: shouldResetApproval
+        ? 'Đã cập nhật đề thi — trạng thái chuyển về Nháp và cần Admin khác duyệt lại'
+        : 'Test updated successfully',
       data,
       status: 200,
     };
@@ -524,7 +822,7 @@ export class TestService {
    * Test structure preview: count questions per type per part.
    * Used by FE to render "Xem trước đề" card before starting a test.
    */
-  async getTestPreview(idTest: string) {
+  async getTestPreview(idTest: string, viewerRole?: Role) {
     const test = await this.databaseService.test.findUnique({
       where: { idTest },
       include: {
@@ -538,6 +836,12 @@ export class TestService {
       },
     });
     if (!test) throw new NotFoundException('Test not found');
+    if (
+      viewerRole !== Role.ADMIN &&
+      test.approvalStatus !== TestApprovalStatus.APPROVED
+    ) {
+      throw new ForbiddenException('Đề thi chưa được phê duyệt để công khai');
+    }
 
     const parts = test.parts.map((part, idx) => {
       const grouped = new Map<string, number>();
@@ -579,14 +883,22 @@ export class TestService {
     );
   }
 
-  async getTest(idTest: string) {
+  async getTest(idTest: string, viewerRole?: Role) {
     const testInfo = await this.databaseService.test.findUnique({
       where: { idTest },
-      select: { testType: true },
+      select: { testType: true, approvalStatus: true },
     });
 
     if (!testInfo) {
       throw new BadRequestException('Test not found');
+    }
+
+    if (
+      viewerRole !== Role.ADMIN &&
+      testInfo.approvalStatus &&
+      testInfo.approvalStatus !== TestApprovalStatus.APPROVED
+    ) {
+      throw new ForbiddenException('Đề thi chưa được phê duyệt để công khai');
     }
 
     let data: any;
@@ -718,7 +1030,10 @@ export class TestService {
   // MASS-IMPORT — AI Crawler sends a single JSON to create an entire R/L test
   // ============================================================================
 
-  async importFullReadingListeningTest(dto: ImportFullTestDto) {
+  async importFullReadingListeningTest(
+    dto: ImportFullTestDto,
+    actorId?: string,
+  ) {
     if (
       dto.testType !== TestType.READING &&
       dto.testType !== TestType.LISTENING
@@ -728,18 +1043,19 @@ export class TestService {
       );
     }
 
+    const effectiveUserId = actorId || dto.idUser;
     const existingUser = await this.databaseService.user.findUnique({
-      where: { idUser: dto.idUser },
+      where: { idUser: effectiveUserId },
     });
     if (!existingUser) throw new BadRequestException('User not found');
 
     // Use interactive $transactionWithRetry for full control — questions need both idPart and idQuestionGroup
     const data = await this.databaseService.$transactionWithRetry(
       async (tx) => {
-        // 1. Create the Test
+        // 1. Create the Test (starts as DRAFT)
         const test = await tx.test.create({
           data: {
-            idUser: dto.idUser,
+            idUser: effectiveUserId,
             title: dto.title,
             description: dto.description ?? null,
             img: dto.img ?? null,
@@ -748,6 +1064,7 @@ export class TestService {
             numberQuestion: dto.numberQuestion,
             audioUrl: dto.audioUrl ?? null,
             level: dto.level ?? 'Low',
+            approvalStatus: TestApprovalStatus.DRAFT,
           },
         });
 
@@ -847,9 +1164,10 @@ export class TestService {
   // WRITING TEST — Create a complete Writing test with tasks
   // ============================================================================
 
-  async createWritingTest(dto: CreateWritingTestDto) {
+  async createWritingTest(dto: CreateWritingTestDto, actorId?: string) {
+    const effectiveUserId = actorId || dto.idUser;
     const existingUser = await this.databaseService.user.findUnique({
-      where: { idUser: dto.idUser },
+      where: { idUser: effectiveUserId },
     });
     if (!existingUser) throw new BadRequestException('User not found');
 
@@ -861,13 +1179,14 @@ export class TestService {
 
     const data = await this.databaseService.test.create({
       data: {
-        idUser: dto.idUser,
+        idUser: effectiveUserId,
         title: dto.title,
         description: dto.description ?? null,
         testType: TestType.WRITING,
         duration: dto.duration,
         numberQuestion: dto.writingTasks.length,
         level: dto.level ?? 'Low',
+        approvalStatus: TestApprovalStatus.DRAFT,
         writingTasks: {
           create: dto.writingTasks.map((task) => ({
             title: task.title,
@@ -884,7 +1203,7 @@ export class TestService {
     });
 
     await Promise.all([
-      this.cache.del(`tests_user_${dto.idUser}`),
+      this.cache.del(`tests_user_${effectiveUserId}`),
       this.cache.del('tests_all'),
     ]);
 
@@ -899,9 +1218,10 @@ export class TestService {
   // SPEAKING TEST — Create a complete Speaking test with tasks and questions
   // ============================================================================
 
-  async createSpeakingTest(dto: CreateSpeakingTestDto) {
+  async createSpeakingTest(dto: CreateSpeakingTestDto, actorId?: string) {
+    const effectiveUserId = actorId || dto.idUser;
     const existingUser = await this.databaseService.user.findUnique({
-      where: { idUser: dto.idUser },
+      where: { idUser: effectiveUserId },
     });
     if (!existingUser) throw new BadRequestException('User not found');
 
@@ -913,13 +1233,14 @@ export class TestService {
 
     const data = await this.databaseService.test.create({
       data: {
-        idUser: dto.idUser,
+        idUser: effectiveUserId,
         title: dto.title,
         description: dto.description ?? null,
         testType: TestType.SPEAKING,
         duration: dto.duration,
         numberQuestion: dto.speakingTasks.length,
         level: dto.level ?? 'Low',
+        approvalStatus: TestApprovalStatus.DRAFT,
         speakingTasks: {
           create: dto.speakingTasks.map((task) => ({
             title: task.title,
@@ -947,7 +1268,7 @@ export class TestService {
     });
 
     await Promise.all([
-      this.cache.del(`tests_user_${dto.idUser}`),
+      this.cache.del(`tests_user_${effectiveUserId}`),
       this.cache.del('tests_all'),
     ]);
 

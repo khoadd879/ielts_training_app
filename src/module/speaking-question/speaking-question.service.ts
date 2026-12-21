@@ -5,6 +5,8 @@ import { DatabaseService } from 'src/database/database.service';
 import { Prisma } from '@prisma/client';
 import { CreateBulkSpeakingQuestionDto } from './dto/create-bulk-speaking.dto';
 
+import { resetTestApprovalBySpeakingTaskId } from '../test/test-approval.helper';
+
 @Injectable()
 export class SpeakingQuestionService {
   constructor(private readonly databaseService: DatabaseService) {}
@@ -61,6 +63,11 @@ export class SpeakingQuestionService {
       },
     });
 
+    await resetTestApprovalBySpeakingTaskId(
+      this.databaseService,
+      existingSpeakingQuestion.idSpeakingTask,
+    );
+
     return {
       message: 'Speaking question updated successfully',
       data,
@@ -85,6 +92,11 @@ export class SpeakingQuestionService {
         idSpeakingQuestion: id,
       },
     });
+
+    await resetTestApprovalBySpeakingTaskId(
+      this.databaseService,
+      existingSpeakingQuestion.idSpeakingTask,
+    );
 
     return {
       message: 'Speaking question removed successfully',
@@ -117,6 +129,11 @@ export class SpeakingQuestionService {
       await this.databaseService.speakingQuestion.createManyAndReturn({
         data: dataToInsert,
       });
+
+    await resetTestApprovalBySpeakingTaskId(
+      this.databaseService,
+      idSpeakingTask,
+    );
 
     return {
       message: `Successfully created ${createdQuestions.length} questions for topic: ${topic}`,
