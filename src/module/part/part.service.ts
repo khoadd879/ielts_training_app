@@ -7,6 +7,8 @@ import {
   getSkillLimits,
 } from 'src/helpers/ielts-test-limits';
 
+import { resetTestApprovalIfNeeded } from '../test/test-approval.helper';
+
 @Injectable()
 export class PartService {
   constructor(private readonly databaseService: DatabaseService) {}
@@ -49,6 +51,8 @@ export class PartService {
         audioUrl: audioUrl ?? null,
       },
     });
+
+    await resetTestApprovalIfNeeded(this.databaseService, idTest);
 
     return {
       message: 'Part created successfully',
@@ -151,6 +155,11 @@ export class PartService {
       },
     });
 
+    await resetTestApprovalIfNeeded(
+      this.databaseService,
+      idTest || existingPart.idTest,
+    );
+
     return {
       message: 'Part updated successfully',
       data,
@@ -172,6 +181,7 @@ export class PartService {
       }),
       this.databaseService.part.delete({ where: { idPart } }),
     ]);
+    await resetTestApprovalIfNeeded(this.databaseService, existingPart.idTest);
     return {
       message: 'Delete part successfully',
       status: 200,

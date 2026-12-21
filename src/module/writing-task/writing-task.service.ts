@@ -4,6 +4,8 @@ import { UpdateWritingTaskDto } from './dto/update-writing-task.dto';
 import { DatabaseService } from 'src/database/database.service';
 import { CloudinaryService } from 'src/cloudinary/cloudinary.service';
 
+import { resetTestApprovalIfNeeded } from '../test/test-approval.helper';
+
 @Injectable()
 export class WritingTaskService {
   constructor(
@@ -70,6 +72,8 @@ export class WritingTaskService {
         timeLimit: Number(timeLimit),
       },
     });
+
+    await resetTestApprovalIfNeeded(this.databaseService, idTest);
 
     return {
       message: 'Writing task created successfully',
@@ -185,6 +189,11 @@ export class WritingTaskService {
       },
     });
 
+    await resetTestApprovalIfNeeded(
+      this.databaseService,
+      idTest || existingWritingTask.idTest,
+    );
+
     return {
       message: 'Writing task updated successfully',
       data,
@@ -214,6 +223,10 @@ export class WritingTaskService {
         },
       }),
     ]);
+    await resetTestApprovalIfNeeded(
+      this.databaseService,
+      existingWritingTask.idTest,
+    );
     return {
       message: 'Writing task deleted successfully',
       status: 200,

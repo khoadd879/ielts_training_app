@@ -21,6 +21,8 @@ import { ApiBearerAuth, ApiBody } from '@nestjs/swagger';
 export class PartController {
   constructor(private readonly partService: PartService) {}
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Post('create-part')
   create(@Body() createPartDto: CreatePartDto) {
     return this.partService.create(createPartDto);
@@ -32,12 +34,14 @@ export class PartController {
   }
 
   @UseGuards(RolesGuard)
-  @Roles(Role.ADMIN, Role.GIAOVIEN)
+  @Roles(Role.ADMIN)
   @Get('get-one/:idPart')
   findOne(@Param('idPart') id: string) {
     return this.partService.findOne(id);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Patch('update/:idPart')
   update(
     @Param('idPart') idPart: string,
@@ -46,6 +50,8 @@ export class PartController {
     return this.partService.update(idPart, updatePartDto);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @Delete('delete/:idPart')
   remove(@Param('idPart') idPart: string) {
     return this.partService.remove(idPart);

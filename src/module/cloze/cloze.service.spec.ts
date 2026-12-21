@@ -109,7 +109,7 @@ describe('ClozeService', () => {
               idClozeBlank: true,
               position: true,
               correctAnswer: true,
-              vocabSeed: { select: { word: true } },
+              vocabSeed: { select: { word: true, imageUrl: true } },
             },
             orderBy: { position: 'asc' },
           },

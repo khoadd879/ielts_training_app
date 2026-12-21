@@ -1,3 +1,5 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { PrismaClient, VocabType } from '@prisma/client';
 import {
   CURATED_IELTS_VOCAB_SEEDS,
@@ -6,6 +8,10 @@ import {
 import { cleanTextField } from '../src/module/vocab-pool/vocab-seed-validator';
 
 const prisma = new PrismaClient();
+const SEED_IMAGES_PATH = path.resolve(__dirname, '../prisma/vocab-seed-images.json');
+const SEED_IMAGE_MAP: Record<string, string> = fs.existsSync(SEED_IMAGES_PATH)
+  ? JSON.parse(fs.readFileSync(SEED_IMAGES_PATH, 'utf-8'))
+  : {};
 
 const CORRUPTED_USER_VOCAB_WORD_RE =
   /^\/.*\/$|[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i;
@@ -105,6 +111,7 @@ async function run() {
     const ipa = phonetic.replace(/^\/|\/$/g, '');
     const meaning = cleanTextField(entry.meaning);
     const example = cleanTextField(entry.example);
+    const fallbackImageUrl = SEED_IMAGE_MAP[word.toLowerCase()] ?? null;
 
     const record = await prisma.vocabSeed.upsert({
       where: {
@@ -129,11 +136,18 @@ async function run() {
         ipa,
         meaning,
         example,
+        imageUrl: fallbackImageUrl,
         tier: entry.tier,
         frequencyRank: i + 1,
         isVerified: true,
       },
     });
+    if (!record.imageUrl && fallbackImageUrl) {
+      await prisma.vocabSeed.update({
+        where: { idSeed: record.idSeed },
+        data: { imageUrl: fallbackImageUrl },
+      });
+    }
 
     curatedSeedIds.push(record.idSeed);
     seedByLowerWord.set(word.toLowerCase(), {

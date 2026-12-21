@@ -4,14 +4,20 @@ import {
   InternalServerErrorException,
   Logger,
 } from '@nestjs/common';
-import { Role, TeacherReviewStatus, TestStatus } from '@prisma/client';
+import {
+  Role,
+  TeacherReviewStatus,
+  TestApprovalStatus,
+  TestStatus,
+} from '@prisma/client';
 import { DatabaseService } from 'src/database/database.service';
 
 export type NotificationType =
   | 'TEST_RESULT'
   | 'TEACHER_REVIEW_COMPLETED'
   | 'PENDING_REVIEW'
-  | 'PENDING_MODERATION';
+  | 'PENDING_MODERATION'
+  | 'PENDING_TEST_APPROVAL';
 
 export type NotificationItem = {
   id: string;
@@ -126,21 +132,41 @@ export class NotificationsService {
     userId: string,
     role: Role,
   ): Promise<NotificationsResponse> {
-    const tickets = await this.prisma.teacherReviewTicket.findMany({
-      where: { status: TeacherReviewStatus.PENDING },
-      orderBy: { createdAt: 'desc' },
-      take: 10,
-      include: {
-        testResult: {
-          include: {
-            test: { select: { title: true, testType: true } },
-            user: { select: { nameUser: true } },
+    const [tickets, pendingTests] = await Promise.all([
+      this.prisma.teacherReviewTicket.findMany({
+        where: { status: TeacherReviewStatus.PENDING },
+        orderBy: { createdAt: 'desc' },
+        take: 10,
+        include: {
+          testResult: {
+            include: {
+              test: { select: { title: true, testType: true } },
+              user: { select: { nameUser: true } },
+            },
           },
         },
-      },
-    });
+      }),
+      role === Role.ADMIN && this.prisma.test?.findMany
+        ? this.prisma.test.findMany({
+            where: {
+              approvalStatus: TestApprovalStatus.PENDING_APPROVAL,
+              idUser: { not: userId },
+            },
+            orderBy: { submittedAt: 'desc' },
+            take: 10,
+            select: {
+              idTest: true,
+              title: true,
+              testType: true,
+              submittedAt: true,
+              updatedAt: true,
+              user: { select: { nameUser: true } },
+            },
+          })
+        : Promise.resolve([]),
+    ]);
 
-    const items: NotificationItem[] = tickets.map((t) => {
+    const ticketItems: NotificationItem[] = tickets.map((t) => {
       const type = t.testResult?.test?.testType ?? 'WRITING';
       const student = t.testResult?.user?.nameUser ?? 'Học viên';
       const testName = t.testResult?.test?.title ?? `Bài ${type}`;
@@ -157,6 +183,22 @@ export class NotificationsService {
         createdAt: (t.createdAt ?? new Date()).toISOString(),
       };
     });
+
+    const approvalItems: NotificationItem[] = pendingTests.map((t) => ({
+      id: `test-approval-${t.idTest}`,
+      type: 'PENDING_TEST_APPROVAL' as const,
+      title: `Đề ${t.testType} chờ bạn phê duyệt`,
+      message: `${t.title} — tạo bởi ${t.user?.nameUser ?? 'Admin'}`,
+      href: '/admin/testManager?status=PENDING_APPROVAL',
+      createdAt: (t.submittedAt ?? t.updatedAt ?? new Date()).toISOString(),
+    }));
+
+    const items = [...approvalItems, ...ticketItems]
+      .sort(
+        (a, b) =>
+          new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+      )
+      .slice(0, 15);
 
     return { unreadCount: items.length, items };
   }

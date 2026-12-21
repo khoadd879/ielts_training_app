@@ -8,6 +8,8 @@ import { UpdateQuestionGroupDto } from './dto/update-question-group.dto';
 import { DatabaseService } from 'src/database/database.service';
 import { CloudinaryService } from 'src/cloudinary/cloudinary.service';
 
+import { resetTestApprovalByPartId } from '../test/test-approval.helper';
+
 @Injectable()
 export class QuestionGroupService {
   constructor(
@@ -43,6 +45,8 @@ export class QuestionGroupService {
         _count: { select: { questions: true } },
       },
     });
+
+    await resetTestApprovalByPartId(this.databaseService, dto.idPart);
 
     return {
       message: 'Question group created successfully',
@@ -130,6 +134,11 @@ export class QuestionGroupService {
       },
     });
 
+    await resetTestApprovalByPartId(
+      this.databaseService,
+      dto.idPart || existing.idPart,
+    );
+
     return {
       message: 'Question group updated successfully',
       data,
@@ -147,6 +156,8 @@ export class QuestionGroupService {
     await this.databaseService.questionGroup.delete({
       where: { idQuestionGroup },
     });
+
+    await resetTestApprovalByPartId(this.databaseService, existing.idPart);
 
     return {
       message: 'Question group deleted successfully',

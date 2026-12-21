@@ -24,6 +24,12 @@ export class CreateVocabSeedDto {
   @IsOptional()
   example?: string;
 
+  @ApiProperty({ example: 'https://res.cloudinary.com/demo/image/upload/vocab.jpg', required: false })
+  @IsString()
+  @IsOptional()
+  @MaxLength(1000)
+  imageUrl?: string;
+
   @ApiProperty({ example: '/ɪˈfem(ə)rəl/', required: false })
   @IsString()
   @IsOptional()

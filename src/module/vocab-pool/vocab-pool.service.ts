@@ -160,6 +160,15 @@ export class VocabPoolService {
           raw.example ?? raw.Example ?? raw['Ví dụ'] ?? raw['Ngữ cảnh'] ?? '',
         ),
       );
+      const imageUrl = String(
+        raw.imageUrl ??
+          raw.ImageUrl ??
+          raw.image ??
+          raw.Image ??
+          raw['Ảnh'] ??
+          raw['Hình ảnh'] ??
+          '',
+      ).trim();
       const tierRaw = raw.tier ?? raw.Tier ?? raw['Cấp độ'] ?? raw.level ?? raw.Level;
 
       if (!word) {
@@ -178,6 +187,7 @@ export class VocabPoolService {
         meaning,
         phonetic: phonetic || null,
         example: example || null,
+        imageUrl: imageUrl || null,
       });
       if (qualityError) {
         errors.push({ row: rowNum, word, error: qualityError });
@@ -206,6 +216,7 @@ export class VocabPoolService {
               meaning,
               ...(phonetic && { phonetic, ipa: phonetic.replace(/^\/|\/$/g, '') }),
               ...(example && { example }),
+              ...(imageUrl && { imageUrl }),
               tier,
               isVerified: true,
             },
@@ -220,6 +231,7 @@ export class VocabPoolService {
               phonetic: phonetic || null,
               ipa: phonetic ? phonetic.replace(/^\/|\/$/g, '') : null,
               example: example || null,
+              imageUrl: imageUrl || null,
               tier,
               isVerified: true,
             },
@@ -254,6 +266,7 @@ export class VocabPoolService {
         Phonetic: '/əˈbæn.dən/',
         Example: 'He abandoned his car after the accident.',
         Tier: 1,
+        ImageUrl: '',
       },
       {
         Word: 'beneficial',
@@ -262,6 +275,7 @@ export class VocabPoolService {
         Phonetic: '/ˌben.ɪˈfɪʃ.əl/',
         Example: 'Regular exercise is beneficial for overall health.',
         Tier: 2,
+        ImageUrl: '',
       },
       {
         Word: 'investigate',
@@ -270,6 +284,7 @@ export class VocabPoolService {
         Phonetic: '/ɪnˈves.tɪ.ɡeɪt/',
         Example: 'The police are investigating the crime scene.',
         Tier: 2,
+        ImageUrl: '',
       },
       {
         Word: 'evidence',
@@ -278,6 +293,7 @@ export class VocabPoolService {
         Phonetic: '/ˈev.ɪ.dəns/',
         Example: 'Researchers found strong evidence supporting the theory.',
         Tier: 1,
+        ImageUrl: '',
       },
       {
         Word: 'break the ice',
@@ -286,6 +302,7 @@ export class VocabPoolService {
         Phonetic: '',
         Example: 'He told a funny joke to break the ice at the meeting.',
         Tier: 3,
+        ImageUrl: '',
       },
     ];
 
@@ -297,6 +314,7 @@ export class VocabPoolService {
       { wch: 20 }, // Phonetic
       { wch: 55 }, // Example
       { wch: 10 }, // Tier
+      { wch: 45 }, // ImageUrl
     ];
 
     const wb = XLSX.utils.book_new();

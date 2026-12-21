@@ -11,12 +11,14 @@ import {
   Param,
   Delete,
   Query,
+  Req,
   UseInterceptors,
   UploadedFiles,
 } from '@nestjs/common';
 import { TestService } from './test.service';
 import { CreateTestDto } from './dto/create-test.dto';
 import { UpdateTestDto } from './dto/update-test.dto';
+import { RejectTestDto } from './dto/reject-test.dto';
 import {
   ImportFullTestDto,
   CreateWritingTestDto,
@@ -34,6 +36,8 @@ export class TestController {
   constructor(private readonly testService: TestService) {}
 
   @Post('create-test')
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @UseInterceptors(
     FileFieldsInterceptor([
       { name: 'img', maxCount: 1 }, // ảnh
@@ -58,6 +62,7 @@ export class TestController {
     },
   })
   async create(
+    @Req() req: any,
     @Body() createTestDto: CreateTestDto,
     @UploadedFiles()
     files: { img?: Express.Multer.File[]; audioUrl?: Express.Multer.File[] },
@@ -66,15 +71,52 @@ export class TestController {
       createTestDto,
       files?.img?.[0],
       files?.audioUrl?.[0],
+      req.user?.userId,
     );
   }
 
+  @Get('admin/list')
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
+  getAdminList(@Query() query: GetAllTestQueryDto) {
+    return this.testService.findAllForAdmin(query);
+  }
+
+  @Post(':idTest/submit-approval')
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
+  submitForApproval(@Param('idTest') idTest: string, @Req() req: any) {
+    return this.testService.submitForApproval(idTest, req.user);
+  }
+
+  @Post(':idTest/approve')
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
+  approveTest(@Param('idTest') idTest: string, @Req() req: any) {
+    return this.testService.approveTest(idTest, req.user);
+  }
+
+  @Post(':idTest/reject')
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
+  rejectTest(
+    @Param('idTest') idTest: string,
+    @Body() dto: RejectTestDto,
+    @Req() req: any,
+  ) {
+    return this.testService.rejectTest(idTest, req.user, dto.reason);
+  }
+
   @Get('get-all-by-id-user/:idUser')
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   findAll(@Param('idUser') idUser: string, @Query() pagination: PaginationDto) {
     return this.testService.findAllTestCreatedByIdUser(idUser, pagination);
   }
 
   @Patch('update-test/:idTest')
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   @UseInterceptors(
     FileFieldsInterceptor([
       { name: 'img', maxCount: 1 }, // ảnh
@@ -100,6 +142,7 @@ export class TestController {
   })
   update(
     @Param('idTest') idTest: string,
+    @Req() req: any,
     @Body() updateTestDto: UpdateTestDto,
     @UploadedFiles()
     files: { img?: Express.Multer.File[]; audioUrl?: Express.Multer.File[] },
@@ -109,6 +152,7 @@ export class TestController {
       updateTestDto,
       files?.img?.[0],
       files?.audioUrl?.[0],
+      req.user?.userId,
     );
   }
 
@@ -118,8 +162,8 @@ export class TestController {
   }
 
   @Get('preview/:idTest')
-  getTestPreview(@Param('idTest') idTest: string) {
-    return this.testService.getTestPreview(idTest);
+  getTestPreview(@Param('idTest') idTest: string, @Req() req: any) {
+    return this.testService.getTestPreview(idTest, req.user?.role);
   }
 
   @Get('get-all-test')
@@ -129,41 +173,46 @@ export class TestController {
   }
 
   @Get('get-detail-in-test/:idTest')
-  getTest(@Param('idTest') idTest: string) {
-    return this.testService.getTest(idTest);
+  getTest(@Param('idTest') idTest: string, @Req() req: any) {
+    return this.testService.getTest(idTest, req.user?.role);
   }
 
   @UseGuards(RolesGuard)
-  @Roles(Role.ADMIN, Role.GIAOVIEN)
+  @Roles(Role.ADMIN)
   @Get('get-answers-in-test/:idTest')
   getAnswerInTest(@Param('idTest') idTest: string) {
     return this.testService.getAnswerInTest(idTest);
   }
 
   @Delete('delete-test/:idTest')
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
   remove(@Param('idTest') idTest: string) {
     return this.testService.remove(idTest);
   }
 
   // ============================================================================
-  // AI Worker endpoints — mass import entire R/L test from crawler
+  // Admin bulk import endpoints (locked to ADMIN, never @Public)
   // ============================================================================
 
   @Post('import-reading-listening')
-  @Public()
-  importReadingListening(@Body() dto: ImportFullTestDto) {
-    return this.testService.importFullReadingListeningTest(dto);
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
+  importReadingListening(@Body() dto: ImportFullTestDto, @Req() req: any) {
+    return this.testService.importFullReadingListeningTest(dto, req.user?.userId);
   }
 
   @Post('create-writing-test')
-  @Public()
-  createWriting(@Body() dto: CreateWritingTestDto) {
-    return this.testService.createWritingTest(dto);
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
+  createWriting(@Body() dto: CreateWritingTestDto, @Req() req: any) {
+    return this.testService.createWritingTest(dto, req.user?.userId);
   }
 
   @Post('create-speaking-test')
-  @Public()
-  createSpeaking(@Body() dto: CreateSpeakingTestDto) {
-    return this.testService.createSpeakingTest(dto);
+  @UseGuards(RolesGuard)
+  @Roles(Role.ADMIN)
+  createSpeaking(@Body() dto: CreateSpeakingTestDto, @Req() req: any) {
+    return this.testService.createSpeakingTest(dto, req.user?.userId);
   }
 }
