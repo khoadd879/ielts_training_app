@@ -38,6 +38,7 @@ export class SpeakingQuestionService {
   async update(
     id: string,
     updateSpeakingQuestionDto: UpdateSpeakingQuestionDto,
+    actorId?: string,
   ) {
     const existingSpeakingQuestion =
       await this.databaseService.speakingQuestion.findUnique({
@@ -66,6 +67,7 @@ export class SpeakingQuestionService {
     await resetTestApprovalBySpeakingTaskId(
       this.databaseService,
       existingSpeakingQuestion.idSpeakingTask,
+      actorId,
     );
 
     return {
@@ -75,7 +77,7 @@ export class SpeakingQuestionService {
     };
   }
 
-  async remove(id: string) {
+  async remove(id: string, actorId?: string) {
     const existingSpeakingQuestion =
       await this.databaseService.speakingQuestion.findUnique({
         where: {
@@ -96,6 +98,7 @@ export class SpeakingQuestionService {
     await resetTestApprovalBySpeakingTaskId(
       this.databaseService,
       existingSpeakingQuestion.idSpeakingTask,
+      actorId,
     );
 
     return {
@@ -104,7 +107,7 @@ export class SpeakingQuestionService {
     };
   }
 
-  async createBulk(dto: CreateBulkSpeakingQuestionDto) {
+  async createBulk(dto: CreateBulkSpeakingQuestionDto, actorId?: string) {
     const { idSpeakingTask, topic, preparationTime, questions } = dto;
 
     const existingTask = await this.databaseService.speakingTask.findUnique({
@@ -133,6 +136,7 @@ export class SpeakingQuestionService {
     await resetTestApprovalBySpeakingTaskId(
       this.databaseService,
       idSpeakingTask,
+      actorId,
     );
 
     return {

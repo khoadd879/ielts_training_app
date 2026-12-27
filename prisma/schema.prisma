@@ -42,6 +42,8 @@ model User {
   verificationCodes       VerificationCode[]
   tests                   Test[]
   reviewedTests           Test[]           @relation("ReviewedTests")
+  lastModifiedTests       Test[]           @relation("LastModifiedTests")
+  submittedTests          Test[]           @relation("SubmittedTests")
   userTestResults         UserTestResult[]
   userAnswers             UserAnswer[]
   userWritingSubmissions  UserWritingSubmission[]
@@ -113,16 +115,20 @@ model Test {
   numberQuestion  Int /// Total number of questions
   audioUrl        String? /// Master audio URL (for Listening tests)
   level           Level              @default(Low)
-  approvalStatus  TestApprovalStatus @default(DRAFT)
-  submittedAt     DateTime?
-  reviewedById    String?
-  reviewedAt      DateTime?
-  rejectionReason String?
-  createdAt       DateTime           @default(now())
-  updatedAt       DateTime           @updatedAt
+  approvalStatus   TestApprovalStatus @default(DRAFT)
+  lastModifiedById String?
+  submittedById    String?
+  submittedAt      DateTime?
+  reviewedById     String?
+  reviewedAt       DateTime?
+  rejectionReason  String?
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
 
   // Relations
   user            User             @relation(fields: [idUser], references: [idUser], onDelete: Cascade)
+  lastModifiedBy  User?            @relation("LastModifiedTests", fields: [lastModifiedById], references: [idUser], onDelete: SetNull)
+  submittedBy     User?            @relation("SubmittedTests", fields: [submittedById], references: [idUser], onDelete: SetNull)
   reviewedBy      User?            @relation("ReviewedTests", fields: [reviewedById], references: [idUser], onDelete: SetNull)
   parts           Part[]
   writingTasks    WritingTask[]

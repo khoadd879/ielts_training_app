@@ -9,6 +9,7 @@ import {
   Patch,
   Param,
   Delete,
+  Req,
   UseGuards,
   UseInterceptors,
   UploadedFile,
@@ -42,12 +43,14 @@ export class WritingTaskController {
     },
   })
   async create(
+    @Req() req: any,
     @Body() createWritingTaskDto: CreateWritingTaskDto,
     @UploadedFile() image?: Express.Multer.File,
   ) {
     return this.writingTaskService.createWritingTask(
       createWritingTaskDto,
       image,
+      req.user?.userId,
     );
   }
 
@@ -80,6 +83,7 @@ export class WritingTaskController {
   })
   update(
     @Param('idWritingTask') idWritingTask: string,
+    @Req() req: any,
     @Body() updateWritingTaskDto: UpdateWritingTaskDto,
     @UploadedFile() image?: Express.Multer.File,
   ) {
@@ -87,13 +91,14 @@ export class WritingTaskController {
       idWritingTask,
       updateWritingTaskDto,
       image,
+      req.user?.userId,
     );
   }
 
   @UseGuards(RolesGuard)
   @Roles(Role.ADMIN)
   @Delete('delete-writing-task/:idWritingTask')
-  remove(@Param('idWritingTask') idWritingTask: string) {
-    return this.writingTaskService.remove(idWritingTask);
+  remove(@Param('idWritingTask') idWritingTask: string, @Req() req: any) {
+    return this.writingTaskService.remove(idWritingTask, req.user?.userId);
   }
 }

@@ -30,6 +30,7 @@ import {
   WritingTaskType,
 } from '@prisma/client';
 import { GetAllTestQueryDto } from './dto/get-all-test-query.dto';
+import { isSelfApprovalActor } from './test-approval.helper';
 
 export interface ApprovalActor {
   userId: string;
@@ -128,6 +129,7 @@ export class TestService {
         return tx.test.create({
           data: {
             idUser,
+            lastModifiedById: idUser,
             testType,
             title,
             description,
@@ -422,6 +424,8 @@ export class TestService {
         orderBy: [{ createdAt: 'desc' }],
         include: {
           user: { select: { idUser: true, nameUser: true, email: true } },
+          lastModifiedBy: { select: { idUser: true, nameUser: true, email: true } },
+          submittedBy: { select: { idUser: true, nameUser: true, email: true } },
           reviewedBy: { select: { idUser: true, nameUser: true, email: true } },
           _count: {
             select: {
@@ -515,10 +519,21 @@ export class TestService {
       );
     }
 
+    if (
+      test.lastModifiedById &&
+      test.lastModifiedById !== actor.userId
+    ) {
+      throw new ForbiddenException(
+        'Đề thi vừa được một Admin khác chỉnh sửa. Vui lòng để người chỉnh sửa gửi duyệt (hoặc bạn chỉnh sửa/lưu lại trước khi gửi) để đảm bảo kiểm duyệt chéo 2 người.',
+      );
+    }
+
     const updated = await this.databaseService.test.update({
       where: { idTest },
       data: {
         approvalStatus: TestApprovalStatus.PENDING_APPROVAL,
+        submittedById: actor.userId,
+        lastModifiedById: test.lastModifiedById ?? actor.userId,
         submittedAt: new Date(),
         rejectionReason: null,
       },
@@ -548,9 +563,9 @@ export class TestService {
     });
     if (!test) throw new NotFoundException('Test not found');
 
-    if (test.idUser === actor.userId) {
+    if (isSelfApprovalActor(test, actor.userId)) {
       throw new ForbiddenException(
-        'Admin không thể tự duyệt đề thi do chính mình tạo. Vui lòng nhờ một Admin khác phê duyệt.',
+        'Admin không thể tự duyệt đề thi do chính mình tạo hoặc vừa chỉnh sửa/gửi duyệt. Vui lòng nhờ một Admin khác phê duyệt.',
       );
     }
 
@@ -602,9 +617,9 @@ export class TestService {
     });
     if (!test) throw new NotFoundException('Test not found');
 
-    if (test.idUser === actor.userId) {
+    if (isSelfApprovalActor(test, actor.userId)) {
       throw new ForbiddenException(
-        'Admin không thể tự từ chối đề thi do chính mình tạo',
+        'Admin không thể tự từ chối đề thi do chính mình tạo hoặc vừa chỉnh sửa/gửi duyệt',
       );
     }
 
@@ -736,9 +751,11 @@ export class TestService {
         numberQuestion: Number(numberQuestion),
         img: imageUrl,
         audioUrl: audio,
+        lastModifiedById: actorId ?? existingTest.lastModifiedById ?? existingTest.idUser,
         ...(shouldResetApproval
           ? {
               approvalStatus: TestApprovalStatus.DRAFT,
+              submittedById: null,
               submittedAt: null,
               reviewedById: null,
               reviewedAt: null,
@@ -1056,6 +1073,7 @@ export class TestService {
         const test = await tx.test.create({
           data: {
             idUser: effectiveUserId,
+            lastModifiedById: effectiveUserId,
             title: dto.title,
             description: dto.description ?? null,
             img: dto.img ?? null,
@@ -1180,6 +1198,7 @@ export class TestService {
     const data = await this.databaseService.test.create({
       data: {
         idUser: effectiveUserId,
+        lastModifiedById: effectiveUserId,
         title: dto.title,
         description: dto.description ?? null,
         testType: TestType.WRITING,
@@ -1234,6 +1253,7 @@ export class TestService {
     const data = await this.databaseService.test.create({
       data: {
         idUser: effectiveUserId,
+        lastModifiedById: effectiveUserId,
         title: dto.title,
         description: dto.description ?? null,
         testType: TestType.SPEAKING,

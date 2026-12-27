@@ -440,6 +440,7 @@ export class PdfExamService {
           const test = await tx.test.create({
             data: {
               idUser,
+              lastModifiedById: idUser,
               title: dataToSave.title || `IELTS ${session.testType} Practice`,
               description: `Imported from PDF session ${idSession}`,
               testType: session.testType,

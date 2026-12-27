@@ -10,6 +10,7 @@ import {
   Patch,
   Param,
   Delete,
+  Req,
 } from '@nestjs/common';
 import { PartService } from './part.service';
 import { CreatePartDto } from './dto/create-part.dto';
@@ -24,8 +25,8 @@ export class PartController {
   @UseGuards(RolesGuard)
   @Roles(Role.ADMIN)
   @Post('create-part')
-  create(@Body() createPartDto: CreatePartDto) {
-    return this.partService.create(createPartDto);
+  create(@Body() createPartDto: CreatePartDto, @Req() req: any) {
+    return this.partService.create(createPartDto, req.user?.userId);
   }
 
   @Get('get-all-part-by-idTest/:idTest')
@@ -46,14 +47,15 @@ export class PartController {
   update(
     @Param('idPart') idPart: string,
     @Body() updatePartDto: UpdatePartDto,
+    @Req() req: any,
   ) {
-    return this.partService.update(idPart, updatePartDto);
+    return this.partService.update(idPart, updatePartDto, req.user?.userId);
   }
 
   @UseGuards(RolesGuard)
   @Roles(Role.ADMIN)
   @Delete('delete/:idPart')
-  remove(@Param('idPart') idPart: string) {
-    return this.partService.remove(idPart);
+  remove(@Param('idPart') idPart: string, @Req() req: any) {
+    return this.partService.remove(idPart, req.user?.userId);
   }
 }

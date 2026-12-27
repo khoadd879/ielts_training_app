@@ -9,6 +9,7 @@ import {
   Patch,
   Param,
   Delete,
+  Req,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
@@ -25,8 +26,11 @@ export class SpeakingTaskController {
   @UseGuards(RolesGuard)
   @Roles(Role.ADMIN)
   @Post('create-speaking-task')
-  create(@Body() createSpeakingTaskDto: CreateSpeakingTaskDto) {
-    return this.speakingTaskService.create(createSpeakingTaskDto);
+  create(@Body() createSpeakingTaskDto: CreateSpeakingTaskDto, @Req() req: any) {
+    return this.speakingTaskService.create(
+      createSpeakingTaskDto,
+      req.user?.userId,
+    );
   }
 
   @Get('find-all-speaking-tasks-in-test/:idTest')
@@ -45,17 +49,19 @@ export class SpeakingTaskController {
   update(
     @Param('idSpeakingTask') idSpeakingTask: string,
     @Body() updateSpeakingTaskDto: UpdateSpeakingTaskDto,
+    @Req() req: any,
   ) {
     return this.speakingTaskService.update(
       idSpeakingTask,
       updateSpeakingTaskDto,
+      req.user?.userId,
     );
   }
 
   @UseGuards(RolesGuard)
   @Roles(Role.ADMIN)
   @Delete('remove-speaking-task/:idSpeakingTask')
-  remove(@Param('idSpeakingTask') idSpeakingTask: string) {
-    return this.speakingTaskService.remove(idSpeakingTask);
+  remove(@Param('idSpeakingTask') idSpeakingTask: string, @Req() req: any) {
+    return this.speakingTaskService.remove(idSpeakingTask, req.user?.userId);
   }
 }

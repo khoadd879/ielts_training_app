@@ -38,7 +38,7 @@ export class QuestionService {
     return this.databaseService.question.count({ where: { idPart } });
   }
 
-  async createQuestion(dto: CreateQuestionDto) {
+  async createQuestion(dto: CreateQuestionDto, actorId?: string) {
     const existingGroup = await this.databaseService.questionGroup.findUnique({
       where: { idQuestionGroup: dto.idQuestionGroup },
     });
@@ -69,7 +69,7 @@ export class QuestionService {
       },
     });
 
-    await resetTestApprovalByPartId(this.databaseService, dto.idPart);
+    await resetTestApprovalByPartId(this.databaseService, dto.idPart, actorId);
 
     return {
       message: 'Question created successfully',
@@ -110,7 +110,11 @@ export class QuestionService {
     };
   }
 
-  async updateQuestion(idQuestion: string, dto: UpdateQuestionDto) {
+  async updateQuestion(
+    idQuestion: string,
+    dto: UpdateQuestionDto,
+    actorId?: string,
+  ) {
     const existing = await this.databaseService.question.findUnique({
       where: { idQuestion },
     });
@@ -148,6 +152,7 @@ export class QuestionService {
     await resetTestApprovalByPartId(
       this.databaseService,
       dto.idPart || existing.idPart,
+      actorId,
     );
 
     return {
@@ -157,7 +162,7 @@ export class QuestionService {
     };
   }
 
-  async removeQuestion(idQuestion: string) {
+  async removeQuestion(idQuestion: string, actorId?: string) {
     const existing = await this.databaseService.question.findUnique({
       where: { idQuestion },
     });
@@ -165,7 +170,11 @@ export class QuestionService {
 
     await this.databaseService.question.delete({ where: { idQuestion } });
 
-    await resetTestApprovalByPartId(this.databaseService, existing.idPart);
+    await resetTestApprovalByPartId(
+      this.databaseService,
+      existing.idPart,
+      actorId,
+    );
 
     return {
       message: 'Question deleted successfully',
@@ -173,7 +182,7 @@ export class QuestionService {
     };
   }
 
-  async createManyQuestions(questions: CreateQuestionDto[]) {
+  async createManyQuestions(questions: CreateQuestionDto[], actorId?: string) {
     if (!Array.isArray(questions) || questions.length === 0) {
       throw new BadRequestException(
         'Payload must be a non-empty array of questions',
@@ -283,7 +292,7 @@ export class QuestionService {
     const createdRecords = await this.databaseService.$transaction(createOps);
 
     for (const partId of partIds) {
-      await resetTestApprovalByPartId(this.databaseService, partId);
+      await resetTestApprovalByPartId(this.databaseService, partId, actorId);
     }
 
     return {

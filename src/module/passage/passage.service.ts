@@ -15,6 +15,7 @@ export class PassageService {
   async createPassage(
     createPassageDto: CreatePassageDto,
     file?: Express.Multer.File,
+    actorId?: string,
   ) {
     const { idPart, title, content, description, numberParagraph } =
       createPassageDto;
@@ -50,7 +51,7 @@ export class PassageService {
         numberParagraph: numParagraph,
       },
     });
-    await resetTestApprovalByPartId(this.databaseService, idPart);
+    await resetTestApprovalByPartId(this.databaseService, idPart, actorId);
     return {
       message: 'Passage created successfully',
       data,
@@ -97,6 +98,7 @@ export class PassageService {
     idPassage: string,
     updatePassageDto: UpdatePassageDto,
     file?: Express.Multer.File,
+    actorId?: string,
   ) {
     const { idPart, title, content, description, numberParagraph } =
       updatePassageDto;
@@ -141,7 +143,7 @@ export class PassageService {
         numberParagraph: numParagraph,
       },
     });
-    await resetTestApprovalByPartId(this.databaseService, idPart);
+    await resetTestApprovalByPartId(this.databaseService, idPart, actorId);
     return {
       message: 'Passage updated successfully',
       data,
@@ -149,7 +151,7 @@ export class PassageService {
     };
   }
 
-  async removePassage(idPassage: string) {
+  async removePassage(idPassage: string, actorId?: string) {
     const existingPassage = await this.databaseService.passage.findUnique({
       where: { idPassage },
     });
@@ -165,6 +167,7 @@ export class PassageService {
     await resetTestApprovalByPartId(
       this.databaseService,
       existingPassage.idPart,
+      actorId,
     );
 
     return {

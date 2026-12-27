@@ -84,7 +84,19 @@ describe('Test approval visibility & reviewer notifications', () => {
       expect.objectContaining({
         where: expect.objectContaining({
           approvalStatus: TestApprovalStatus.PENDING_APPROVAL,
-          idUser: { not: 'admin-b' },
+          NOT: {
+            OR: [
+              { submittedById: 'admin-b' },
+              { lastModifiedById: 'admin-b' },
+              {
+                AND: [
+                  { submittedById: null },
+                  { lastModifiedById: null },
+                  { idUser: 'admin-b' },
+                ],
+              },
+            ],
+          },
         }),
       }),
     );

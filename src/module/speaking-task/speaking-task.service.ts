@@ -17,7 +17,7 @@ export class SpeakingTaskService {
     private readonly cloudinaryService: CloudinaryService,
   ) {}
 
-  async create(createSpeakingTaskDto: CreateSpeakingTaskDto) {
+  async create(createSpeakingTaskDto: CreateSpeakingTaskDto, actorId?: string) {
     const { idTest, title, part } = createSpeakingTaskDto;
 
     const existingTest = await this.databaseService.test.findUnique({
@@ -36,7 +36,7 @@ export class SpeakingTaskService {
       },
     });
 
-    await resetTestApprovalIfNeeded(this.databaseService, idTest);
+    await resetTestApprovalIfNeeded(this.databaseService, idTest, actorId);
 
     return {
       message: 'Speaking task created successfully',
@@ -76,6 +76,7 @@ export class SpeakingTaskService {
   async update(
     idSpeakingTask: string,
     updateSpeakingTaskDto: UpdateSpeakingTaskDto,
+    actorId?: string,
   ) {
     const { idTest, title, part } = updateSpeakingTaskDto;
 
@@ -111,6 +112,7 @@ export class SpeakingTaskService {
     await resetTestApprovalIfNeeded(
       this.databaseService,
       idTest || existingSpeakingTask.idTest,
+      actorId,
     );
 
     return {
@@ -120,7 +122,7 @@ export class SpeakingTaskService {
     };
   }
 
-  async remove(id: string) {
+  async remove(id: string, actorId?: string) {
     const existingSpeakingTask =
       await this.databaseService.speakingTask.findUnique({
         where: {
@@ -140,6 +142,7 @@ export class SpeakingTaskService {
     await resetTestApprovalIfNeeded(
       this.databaseService,
       existingSpeakingTask.idTest,
+      actorId,
     );
 
     return {

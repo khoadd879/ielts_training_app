@@ -10,6 +10,7 @@ import {
   Patch,
   Param,
   Delete,
+  Req,
   UsePipes,
 } from '@nestjs/common';
 import { QuestionService } from './question.service';
@@ -28,8 +29,11 @@ export class QuestionController {
   @Roles(Role.ADMIN)
   @Post('create-question')
   @UsePipes(ValidateMetadataPipe)
-  create(@Body() createQuestionDto: CreateQuestionDto) {
-    return this.questionService.createQuestion(createQuestionDto);
+  create(@Body() createQuestionDto: CreateQuestionDto, @Req() req: any) {
+    return this.questionService.createQuestion(
+      createQuestionDto,
+      req.user?.userId,
+    );
   }
 
   @UseGuards(RolesGuard)
@@ -37,8 +41,11 @@ export class QuestionController {
   @Post('create-many-questions')
   @ApiBody({ type: CreateManyQuestionsDto })
   @UsePipes(ValidateMetadataPipe)
-  createMany(@Body() dto: CreateManyQuestionsDto) {
-    return this.questionService.createManyQuestions(dto.questions);
+  createMany(@Body() dto: CreateManyQuestionsDto, @Req() req: any) {
+    return this.questionService.createManyQuestions(
+      dto.questions,
+      req.user?.userId,
+    );
   }
 
   @UseGuards(RolesGuard)
@@ -62,14 +69,19 @@ export class QuestionController {
   update(
     @Param('idQuestion') idQuestion: string,
     @Body() updateQuestionDto: UpdateQuestionDto,
+    @Req() req: any,
   ) {
-    return this.questionService.updateQuestion(idQuestion, updateQuestionDto);
+    return this.questionService.updateQuestion(
+      idQuestion,
+      updateQuestionDto,
+      req.user?.userId,
+    );
   }
 
   @UseGuards(RolesGuard)
   @Roles(Role.ADMIN)
   @Delete('delete-question/:idQuestion')
-  remove(@Param('idQuestion') idQuestion: string) {
-    return this.questionService.removeQuestion(idQuestion);
+  remove(@Param('idQuestion') idQuestion: string, @Req() req: any) {
+    return this.questionService.removeQuestion(idQuestion, req.user?.userId);
   }
 }

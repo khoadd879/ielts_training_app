@@ -9,6 +9,7 @@ import {
   Patch,
   Param,
   Delete,
+  Req,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
@@ -42,10 +43,15 @@ export class PassageController {
     },
   })
   create(
+    @Req() req: any,
     @Body() createPassageDto: CreatePassageDto,
     file?: Express.Multer.File,
   ) {
-    return this.passageService.createPassage(createPassageDto, file);
+    return this.passageService.createPassage(
+      createPassageDto,
+      file,
+      req.user?.userId,
+    );
   }
 
   @Get('get-by-idPart/:idPart')
@@ -78,16 +84,22 @@ export class PassageController {
   })
   update(
     @Param('idPassage') idPassage: string,
+    @Req() req: any,
     @Body() updatePassageDto: UpdatePassageDto,
     file?: Express.Multer.File,
   ) {
-    return this.passageService.updatePassage(idPassage, updatePassageDto, file);
+    return this.passageService.updatePassage(
+      idPassage,
+      updatePassageDto,
+      file,
+      req.user?.userId,
+    );
   }
 
   @UseGuards(RolesGuard)
   @Roles(Role.ADMIN)
   @Delete('delete-passage/:idPassage')
-  remove(@Param('idPassage') idPassage: string) {
-    return this.passageService.removePassage(idPassage);
+  remove(@Param('idPassage') idPassage: string, @Req() req: any) {
+    return this.passageService.removePassage(idPassage, req.user?.userId);
   }
 }

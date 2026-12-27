@@ -15,6 +15,7 @@ export class WritingTaskService {
   async createWritingTask(
     createWritingTaskDto: CreateWritingTaskDto,
     file?: Express.Multer.File,
+    actorId?: string,
   ) {
     const { idTest, taskType, title, timeLimit } = createWritingTaskDto;
 
@@ -73,7 +74,7 @@ export class WritingTaskService {
       },
     });
 
-    await resetTestApprovalIfNeeded(this.databaseService, idTest);
+    await resetTestApprovalIfNeeded(this.databaseService, idTest, actorId);
 
     return {
       message: 'Writing task created successfully',
@@ -122,6 +123,7 @@ export class WritingTaskService {
     idWritingTask: string,
     updateWritingTaskDto: UpdateWritingTaskDto,
     file?: Express.Multer.File,
+    actorId?: string,
   ) {
     const { idTest, taskType, title, timeLimit } = updateWritingTaskDto;
 
@@ -192,6 +194,7 @@ export class WritingTaskService {
     await resetTestApprovalIfNeeded(
       this.databaseService,
       idTest || existingWritingTask.idTest,
+      actorId,
     );
 
     return {
@@ -201,7 +204,7 @@ export class WritingTaskService {
     };
   }
 
-  async remove(idWritingTask: string) {
+  async remove(idWritingTask: string, actorId?: string) {
     const existingWritingTask =
       await this.databaseService.writingTask.findUnique({
         where: {
@@ -226,6 +229,7 @@ export class WritingTaskService {
     await resetTestApprovalIfNeeded(
       this.databaseService,
       existingWritingTask.idTest,
+      actorId,
     );
     return {
       message: 'Writing task deleted successfully',

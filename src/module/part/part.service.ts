@@ -12,7 +12,7 @@ import { resetTestApprovalIfNeeded } from '../test/test-approval.helper';
 @Injectable()
 export class PartService {
   constructor(private readonly databaseService: DatabaseService) {}
-  async create(createPartDto: CreatePartDto) {
+  async create(createPartDto: CreatePartDto, actorId?: string) {
     const { idTest, namePart, order, audioUrl } = createPartDto;
 
     const existingTest = await this.databaseService.test.findUnique({
@@ -52,7 +52,7 @@ export class PartService {
       },
     });
 
-    await resetTestApprovalIfNeeded(this.databaseService, idTest);
+    await resetTestApprovalIfNeeded(this.databaseService, idTest, actorId);
 
     return {
       message: 'Part created successfully',
@@ -122,7 +122,7 @@ export class PartService {
     };
   }
 
-  async update(idPart: string, updatePartDto: UpdatePartDto) {
+  async update(idPart: string, updatePartDto: UpdatePartDto, actorId?: string) {
     const { idTest, namePart, order, audioUrl } = updatePartDto;
 
     if (idTest) {
@@ -158,6 +158,7 @@ export class PartService {
     await resetTestApprovalIfNeeded(
       this.databaseService,
       idTest || existingPart.idTest,
+      actorId,
     );
 
     return {
@@ -167,7 +168,7 @@ export class PartService {
     };
   }
 
-  async remove(idPart: string) {
+  async remove(idPart: string, actorId?: string) {
     const existingPart = await this.databaseService.part.findUnique({
       where: { idPart },
     });
@@ -181,7 +182,11 @@ export class PartService {
       }),
       this.databaseService.part.delete({ where: { idPart } }),
     ]);
-    await resetTestApprovalIfNeeded(this.databaseService, existingPart.idTest);
+    await resetTestApprovalIfNeeded(
+      this.databaseService,
+      existingPart.idTest,
+      actorId,
+    );
     return {
       message: 'Delete part successfully',
       status: 200,

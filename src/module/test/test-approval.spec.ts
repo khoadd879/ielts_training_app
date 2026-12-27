@@ -251,6 +251,8 @@ describe('TestService — Admin-only authoring & 4-eyes cross-admin approval', (
         where: { idTest: 't-approved' },
         data: expect.objectContaining({
           approvalStatus: TestApprovalStatus.DRAFT,
+          lastModifiedById: 'admin-1',
+          submittedById: null,
           reviewedById: null,
           reviewedAt: null,
           rejectionReason: null,
@@ -258,5 +260,63 @@ describe('TestService — Admin-only authoring & 4-eyes cross-admin approval', (
       }),
     );
     expect(res.data.approvalStatus).toBe(TestApprovalStatus.DRAFT);
+  });
+
+  it('blocks an admin from self-approving or self-rejecting a test they edited (even if created by another admin)', async () => {
+    db.test.findUnique.mockResolvedValue({
+      idTest: 't-edited-by-admin2',
+      idUser: 'admin-1',
+      lastModifiedById: 'admin-2',
+      submittedById: 'admin-2',
+      approvalStatus: TestApprovalStatus.PENDING_APPROVAL,
+    });
+
+    await expect(
+      service.approveTest('t-edited-by-admin2', {
+        userId: 'admin-2',
+        role: Role.ADMIN,
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+
+    await expect(
+      service.rejectTest(
+        't-edited-by-admin2',
+        { userId: 'admin-2', role: Role.ADMIN },
+        'self reject attempt',
+      ),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+
+    // Meanwhile original creator admin-1 CAN approve admin-2's edited version
+    db.test.update.mockResolvedValue({
+      idTest: 't-edited-by-admin2',
+      approvalStatus: TestApprovalStatus.APPROVED,
+      reviewedById: 'admin-1',
+    });
+    const res = await service.approveTest('t-edited-by-admin2', {
+      userId: 'admin-1',
+      role: Role.ADMIN,
+    });
+    expect(res.data.approvalStatus).toBe(TestApprovalStatus.APPROVED);
+  });
+
+  it('blocks admin-1 from submitting edits made by admin-2 on their behalf', async () => {
+    db.test.findUnique.mockResolvedValue({
+      idTest: 't-edited-by-admin2',
+      idUser: 'admin-1',
+      lastModifiedById: 'admin-2',
+      title: 'Edited Reading',
+      testType: TestType.READING,
+      approvalStatus: TestApprovalStatus.DRAFT,
+      parts: [{ _count: { questions: 5 } }],
+      writingTasks: [],
+      speakingTasks: [],
+    });
+
+    await expect(
+      service.submitForApproval('t-edited-by-admin2', {
+        userId: 'admin-1',
+        role: Role.ADMIN,
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
   });
 });

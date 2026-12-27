@@ -20,6 +20,7 @@ export class QuestionGroupService {
   async createQuestionGroup(
     dto: CreateQuestionGroupDto,
     file?: Express.Multer.File,
+    actorId?: string,
   ) {
     const existingPart = await this.databaseService.part.findUnique({
       where: { idPart: dto.idPart },
@@ -46,7 +47,7 @@ export class QuestionGroupService {
       },
     });
 
-    await resetTestApprovalByPartId(this.databaseService, dto.idPart);
+    await resetTestApprovalByPartId(this.databaseService, dto.idPart, actorId);
 
     return {
       message: 'Question group created successfully',
@@ -98,6 +99,7 @@ export class QuestionGroupService {
     idQuestionGroup: string,
     dto: UpdateQuestionGroupDto,
     file?: Express.Multer.File,
+    actorId?: string,
   ) {
     const existing = await this.databaseService.questionGroup.findUnique({
       where: { idQuestionGroup },
@@ -137,6 +139,7 @@ export class QuestionGroupService {
     await resetTestApprovalByPartId(
       this.databaseService,
       dto.idPart || existing.idPart,
+      actorId,
     );
 
     return {
@@ -146,7 +149,7 @@ export class QuestionGroupService {
     };
   }
 
-  async removeQuestionGroup(idQuestionGroup: string) {
+  async removeQuestionGroup(idQuestionGroup: string, actorId?: string) {
     const existing = await this.databaseService.questionGroup.findUnique({
       where: { idQuestionGroup },
     });
@@ -157,7 +160,11 @@ export class QuestionGroupService {
       where: { idQuestionGroup },
     });
 
-    await resetTestApprovalByPartId(this.databaseService, existing.idPart);
+    await resetTestApprovalByPartId(
+      this.databaseService,
+      existing.idPart,
+      actorId,
+    );
 
     return {
       message: 'Question group deleted successfully',

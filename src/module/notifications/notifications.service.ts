@@ -150,7 +150,19 @@ export class NotificationsService {
         ? this.prisma.test.findMany({
             where: {
               approvalStatus: TestApprovalStatus.PENDING_APPROVAL,
-              idUser: { not: userId },
+              NOT: {
+                OR: [
+                  { submittedById: userId },
+                  { lastModifiedById: userId },
+                  {
+                    AND: [
+                      { submittedById: null },
+                      { lastModifiedById: null },
+                      { idUser: userId },
+                    ],
+                  },
+                ],
+              },
             },
             orderBy: { submittedAt: 'desc' },
             take: 10,
@@ -161,6 +173,8 @@ export class NotificationsService {
               submittedAt: true,
               updatedAt: true,
               user: { select: { nameUser: true } },
+              lastModifiedBy: { select: { nameUser: true } },
+              submittedBy: { select: { nameUser: true } },
             },
           })
         : Promise.resolve([]),
@@ -184,14 +198,21 @@ export class NotificationsService {
       };
     });
 
-    const approvalItems: NotificationItem[] = pendingTests.map((t) => ({
-      id: `test-approval-${t.idTest}`,
-      type: 'PENDING_TEST_APPROVAL' as const,
-      title: `Đề ${t.testType} chờ bạn phê duyệt`,
-      message: `${t.title} — tạo bởi ${t.user?.nameUser ?? 'Admin'}`,
-      href: '/admin/testManager?status=PENDING_APPROVAL',
-      createdAt: (t.submittedAt ?? t.updatedAt ?? new Date()).toISOString(),
-    }));
+    const approvalItems: NotificationItem[] = pendingTests.map((t) => {
+      const submitter =
+        t.submittedBy?.nameUser ??
+        t.lastModifiedBy?.nameUser ??
+        t.user?.nameUser ??
+        'Admin';
+      return {
+        id: `test-approval-${t.idTest}`,
+        type: 'PENDING_TEST_APPROVAL' as const,
+        title: `Đề ${t.testType} chờ bạn phê duyệt`,
+        message: `${t.title} — gửi duyệt bởi ${submitter}`,
+        href: '/admin/testManager?status=PENDING_APPROVAL',
+        createdAt: (t.submittedAt ?? t.updatedAt ?? new Date()).toISOString(),
+      };
+    });
 
     const items = [...approvalItems, ...ticketItems]
       .sort(

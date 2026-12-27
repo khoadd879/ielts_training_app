@@ -9,6 +9,7 @@ import {
   Patch,
   Param,
   Delete,
+  Req,
   UseGuards,
 } from '@nestjs/common';
 import { SpeakingQuestionService } from './speaking-question.service';
@@ -27,8 +28,14 @@ export class SpeakingQuestionController {
   @UseGuards(RolesGuard)
   @Roles(Role.ADMIN)
   @Post('create-speaking-question')
-  createBulk(@Body() createSpeakingQuestionDto: CreateBulkSpeakingQuestionDto) {
-    return this.speakingQuestionService.createBulk(createSpeakingQuestionDto);
+  createBulk(
+    @Body() createSpeakingQuestionDto: CreateBulkSpeakingQuestionDto,
+    @Req() req: any,
+  ) {
+    return this.speakingQuestionService.createBulk(
+      createSpeakingQuestionDto,
+      req.user?.userId,
+    );
   }
 
   @Get('find-all-speaking-questions-by-id-speaking-task/:idSpeakingTask')
@@ -42,17 +49,25 @@ export class SpeakingQuestionController {
   update(
     @Param('idSpeakingQuestion') idSpeakingQuestion: string,
     @Body() updateSpeakingQuestionDto: UpdateSpeakingQuestionDto,
+    @Req() req: any,
   ) {
     return this.speakingQuestionService.update(
       idSpeakingQuestion,
       updateSpeakingQuestionDto,
+      req.user?.userId,
     );
   }
 
   @UseGuards(RolesGuard)
   @Roles(Role.ADMIN)
   @Delete('remove-speaking-question/:idSpeakingQuestion')
-  remove(@Param('idSpeakingQuestion') idSpeakingQuestion: string) {
-    return this.speakingQuestionService.remove(idSpeakingQuestion);
+  remove(
+    @Param('idSpeakingQuestion') idSpeakingQuestion: string,
+    @Req() req: any,
+  ) {
+    return this.speakingQuestionService.remove(
+      idSpeakingQuestion,
+      req.user?.userId,
+    );
   }
 }

@@ -10,6 +10,7 @@ import {
   Patch,
   Param,
   Delete,
+  Req,
   UseInterceptors,
   UploadedFile,
 } from '@nestjs/common';
@@ -46,10 +47,15 @@ export class QuestionGroupController {
     },
   })
   create(
+    @Req() req: any,
     @Body() createDto: CreateQuestionGroupDto,
     @UploadedFile() file?: Express.Multer.File,
   ) {
-    return this.questionGroupService.createQuestionGroup(createDto, file);
+    return this.questionGroupService.createQuestionGroup(
+      createDto,
+      file,
+      req.user?.userId,
+    );
   }
 
   @Get('get-by-id-part/:idPart')
@@ -87,6 +93,7 @@ export class QuestionGroupController {
   })
   update(
     @Param('idQuestionGroup') idQuestionGroup: string,
+    @Req() req: any,
     @Body() updateDto: UpdateQuestionGroupDto,
     @UploadedFile() file?: Express.Multer.File,
   ) {
@@ -94,13 +101,17 @@ export class QuestionGroupController {
       idQuestionGroup,
       updateDto,
       file,
+      req.user?.userId,
     );
   }
 
   @UseGuards(RolesGuard)
   @Roles(Role.ADMIN)
   @Delete('delete-question-group/:idQuestionGroup')
-  remove(@Param('idQuestionGroup') idQuestionGroup: string) {
-    return this.questionGroupService.removeQuestionGroup(idQuestionGroup);
+  remove(@Param('idQuestionGroup') idQuestionGroup: string, @Req() req: any) {
+    return this.questionGroupService.removeQuestionGroup(
+      idQuestionGroup,
+      req.user?.userId,
+    );
   }
 }
